@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Polymarket 跟单交易员调研助手 Agent · V1</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">PM</div>
+      <div>
+        <h1>Polymarket 跟单交易员调研助手 <span class="badge badge-version">V1+</span></h1>
+        <p class="subtitle">工作流状态机编排 · 异步长任务 SSE · 人工复核门禁 · 智能模拟跟单 & 4h AI 复盘</p>
+      </div>
+    </div>
+    <div class="status-group">
+      <span id="deepseek-pill" class="pill pill-muted">检测 DeepSeek...</span>
+      <span id="scheduler-pill" class="pill pill-muted">4h 调度器检测中...</span>
+      <span id="stats-pill" class="pill pill-muted">加载统计中...</span>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab-btn active" data-tab="batch">批量海选工作流 (HITL)</button>
+    <button class="tab-btn" data-tab="single">单地址深度体检</button>
+    <button class="tab-btn" data-tab="copy">智能模拟跟单 (4h AI 复盘)</button>
+    <button class="tab-btn" data-tab="history">历史任务与 LLM 追踪</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: 批量海选工作流 -->
+    <section id="tab-batch" class="tab-panel active">
+      <div class="card">
+        <div class="card-header">
+          <h2>发起异步批量海选任务</h2>
+          <span class="hint">先由 Python 清洗过滤与延迟回测，再暂停等待人工勾选，最后由 DeepSeek 输出组合配置研报</span>
+        </div>
+
+        <form id="batch-form" class="form-grid">
+          <div class="field field-full">
+            <label for="user-goal">自然语言海选目标（意图解析节点）</label>
+            <textarea id="user-goal" rows="2" placeholder="例如：帮我找适合 5000 美元、手动 1 分钟延迟跟单、专注宏观和政治的高胜率稳健交易员">帮我找适合 5000 美元、手动 60 秒延迟跟单、专注宏观和政治板块的稳健波段交易员</textarea>
+          </div>
+
+          <div class="field">
+            <label for="batch-source">候选交易员数据源</label>
+            <select id="batch-source">
+              <option value="demo_pool" selected>内置 6 类典型样例池（零网络延迟，立刻体验完整链路）</option>
+              <option value="leaderboard">Polymarket 实时排行榜（在线抓取 Data/Gamma/CLOB）</option>
+              <option value="custom_addresses">自定义钱包地址列表（每行一个 0x...）</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="batch-limit">扫描人数上限</label>
+            <input id="batch-limit" type="number" min="1" max="60" value="6" />
+          </div>
+
+          <div class="field">
+            <label for="batch-delay">模拟跟单延迟（秒）</label>
+            <input id="batch-delay" type="number" min="5" max="3600" value="60" />
+          </div>
+
+          <div class="field">
+            <label for="batch-capital">预计跟单资金（USD）</label>
+            <input id="batch-capital" type="number" min="100" step="100" value="5000" />
+          </div>
+
+          <div class="field field-full hidden" id="custom-addresses-wrap">
+            <label for="custom-addresses">自定义钱包地址（每行一个 0x 地址）</label>
+            <textarea id="custom-addresses" rows="3" placeholder="0x...&#10;0x..."></textarea>
+          </div>
+
+          <div class="field field-full checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="batch-use-deepseek" checked />
+              启用真实 DeepSeek API（意图解析 + 候选人画像 + 组合对比研报）
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="batch-require-hitl" checked />
+              开启人工复核门禁（初筛后暂停并保存 Checkpoint，由你勾选后再生成组合研报）
+            </label>
+          </div>
+
+          <div class="actions field-full">
+            <button type="submit" id="btn-start-batch" class="btn btn-primary">启动异步海选工作流</button>
+            <button type="button" id="btn-cancel-batch" class="btn btn-danger hidden">取消当前任务</button>
+            <span id="active-task-meta" class="meta-text"></span>
+          </div>
+        </form>
+      </div>
+
+      <!-- 工作流状态机与 SSE 进度 -->
+      <div id="workflow-panel" class="card hidden">
+        <div class="card-header">
+          <div>
+            <h2>工作流状态机 & 实时进度 (SSE)</h2>
+            <p id="parsed-summary" class="hint"></p>
+          </div>
+          <span id="task-status-badge" class="badge">pending</span>
+        </div>
+
+        <div id="workflow-nodes" class="workflow-nodes"></div>
+
+        <div class="progress-wrap">
+          <div class="progress-bar">
+            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <span id="progress-label" class="progress-label">0 / 0</span>
+        </div>
+
+        <div class="sse-log-wrap">
+          <div class="sse-log-title">实时事件流（Server-Sent Events）</div>
+          <div id="sse-log" class="sse-log"></div>
+        </div>
+      </div>
+
+      <!-- 人工复核门禁与候选排行榜 -->
+      <div id="candidates-panel" class="card hidden">
+        <div class="card-header">
+          <h2>初筛候选交易员榜单</h2>
+          <span class="hint">按「通过硬风控优先 + 可跟单评分降序」排列；点击「详情」查看完整指标与画像</span>
+        </div>
+
+        <div id="hitl-banner" class="hitl-banner hidden">
+          <div>
+            <strong>人工复核门禁已触发（Checkpoint 已保存）</strong>
+            <p>请核对下方候选交易员的延迟留存率、风控标签与细分板块表现，勾选你想纳入组合的交易员，点击右侧按钮恢复工作流。</p>
+          </div>
+          <button id="btn-confirm-hitl" class="btn btn-warning">确认勾选并生成 DeepSeek 组合对比研报</button>
+        </div>
+
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:42px;">勾选</th>
+                <th>交易员</th>
+                <th>可跟单分</th>
+                <th>风控标签</th>
+                <th>原收益 / ROI</th>
+                <th>延迟收益 / 留存率</th>
+                <th>胜率 / 盈亏比</th>
+                <th>中位持仓 / 流动性</th>
+                <th>AI 结论</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="candidates-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 最终多交易员组合对比研报 -->
+      <div id="comparison-panel" class="card hidden">
+        <div class="card-header">
+          <h2>多交易员组合横向对比研报</h2>
+          <span id="comparison-meta" class="pill pill-muted"></span>
+        </div>
+        <div id="comparison-content"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 单地址深度体检 -->
+    <section id="tab-single" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>单钱包地址深度体检</h2>
+          <span class="hint">输入任意 Polymarket 代理钱包地址，或点击下方内置样例一键体验</span>
+        </div>
+
+        <div class="demo-chips" id="single-demo-chips"></div>
+
+        <form id="single-form" class="form-grid">
+          <div class="field field-wide">
+            <label for="single-address">Polymarket 钱包地址 (0x...)</label>
+            <input id="single-address" type="text" placeholder="输入 0x... 钱包地址，或点击上方内置样例" />
+            <input id="single-demo-key" type="hidden" value="" />
+          </div>
+          <div class="field">
+            <label for="single-delay">模拟延迟（秒）</label>
+            <input id="single-delay" type="number" min="5" max="3600" value="60" />
+          </div>
+          <div class="field">
+            <label for="single-capital">跟单资金（USD）</label>
+            <input id="single-capital" type="number" min="100" step="100" value="5000" />
+          </div>
+          <div class="field field-full checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="single-use-deepseek" checked />
+              调用真实 DeepSeek 生成定性风格画像
+            </label>
+          </div>
+          <div class="actions field-full">
+            <button type="submit" id="btn-start-single" class="btn btn-primary">提交单地址异步体检</button>
+            <span id="single-status-text" class="meta-text"></span>
+          </div>
+        </form>
+      </div>
+
+      <div id="single-result-panel" class="card hidden">
+        <div class="card-header">
+          <h2>单地址体检详情报告</h2>
+          <div style="display:flex;gap:10px;align-items:center;">
+            <span id="single-verdict-badge" class="badge"></span>
+            <button id="btn-single-enroll" type="button" class="btn btn-primary btn-sm hidden">+ 加入智能模拟跟单</button>
+          </div>
+        </div>
+        <div id="single-result-content"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 智能模拟跟单 (4h AI 复盘) -->
+    <section id="tab-copy" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>智能模拟跟单总览 & 每 4 小时 AI 复盘守护</h2>
+            <p id="copy-scheduler-detail" class="hint">后台每 4 小时自动同步跟单现状并由 DeepSeek 判断继续、调参、暂停或停止</p>
+          </div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <select id="copy-demo-scenario" class="compact-select" title="样例同步情景（仅内置样例生效）">
+              <option value="normal">同步情景：稳健延续</option>
+              <option value="drift_category">同步情景：策略漂移（乱买Crypto亏钱）</option>
+              <option value="severe_drawdown">同步情景：大幅回撤（触发熔断）</option>
+            </select>
+            <button id="btn-refresh-copy" class="btn btn-secondary">刷新模拟盘</button>
+          </div>
+        </div>
+
+        <div id="copy-kpi-grid" class="kpi-grid"></div>
+
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>交易员</th>
+                <th>状态</th>
+                <th>模拟资金 / 净值</th>
+                <th>累计盈亏 / 回撤</th>
+                <th>当前风控参数</th>
+                <th>下次 AI 复盘</th>
+                <th>AI 自动执行</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="copy-subs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="copy-detail-panel" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 id="copy-detail-title">模拟跟单明细</h2>
+              <p id="copy-detail-subtitle" class="hint"></p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-detail-sync" type="button" class="btn btn-secondary">同步最新成交</button>
+              <button id="btn-detail-review" type="button" class="btn btn-warning btn-sm">立即执行 AI 复盘</button>
+              <button id="btn-detail-edit" type="button" class="btn btn-secondary">编辑参数</button>
+              <button id="btn-detail-start" type="button" class="btn btn-primary btn-sm hidden">手动启动跟单</button>
+              <button id="btn-detail-pause" type="button" class="btn btn-warning btn-sm hidden">手动暂停跟单</button>
+              <button id="btn-detail-stop" type="button" class="btn btn-danger btn-sm hidden">手动停止跟单</button>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div>
+              <h3 class="sub-heading">模拟镜像成交 & 风控拦截记录</h3>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>市场 / 板块</th>
+                      <th>原价 → 模拟价</th>
+                      <th>滑点</th>
+                      <th>状态</th>
+                      <th>模拟盈亏</th>
+                    </tr>
+                  </thead>
+                  <tbody id="copy-orders-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="sub-heading">4 小时 AI 复盘与调参决策记录</h3>
+              <div id="copy-reviews-list" class="review-timeline"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: 历史任务与 LLM 追踪 -->
+    <section id="tab-history" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>异步任务历史记录</h2>
+          <button id="btn-refresh-history" class="btn btn-secondary">刷新列表</button>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>任务 ID</th>
+                <th>类型</th>
+                <th>标题</th>
+                <th>状态</th>
+                <th>当前节点</th>
+                <th>进度</th>
+                <th>创建时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="tasks-history-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <div class="card-header">
+            <h2>已存档交易员体检报告</h2>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>地址</th>
+                  <th>风控标签</th>
+                  <th>评分</th>
+                  <th>LLM 结论</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="reports-history-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>LLM 可观测性日志 (llm_traces)</h2>
+          </div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>节点</th>
+                  <th>模型 / Prompt</th>
+                  <th>Tokens (In/Out)</th>
+                  <th>耗时</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="traces-history-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 交易员完整体检详情弹窗 -->
+  <div id="detail-modal" class="modal hidden">
+    <div class="modal-backdrop" id="modal-close-backdrop"></div>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title">交易员体检详情</h3>
+        <button id="modal-close-btn" class="btn btn-secondary">关闭</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- 加入/编辑 智能模拟跟单参数弹窗 -->
+  <div id="copy-modal" class="modal hidden">
+    <div class="modal-backdrop" id="copy-modal-backdrop"></div>
+    <div class="modal-dialog" style="width:min(680px, 100%);">
+      <div class="modal-header">
+        <h3 id="copy-modal-title">加入智能模拟跟单</h3>
+        <button id="copy-modal-close" class="btn btn-secondary">取消</button>
+      </div>
+      <div class="modal-body">
+        <form id="copy-modal-form" class="form-grid" style="grid-template-columns:1fr 1fr;">
+          <input type="hidden" id="cm-mode" value="enroll" />
+          <input type="hidden" id="cm-sub-id" value="" />
+          <input type="hidden" id="cm-address" value="" />
+          <input type="hidden" id="cm-demo-key" value="" />
+
+          <div class="field field-full">
+            <label for="cm-name">交易员标识</label>
+            <input id="cm-name" type="text" required />
+          </div>
+          <div class="field">
+            <label for="cm-allocation">分配模拟资金 (USD)</label>
+            <input id="cm-allocation" type="number" min="50" step="50" value="1000" required />
+          </div>
+          <div class="field">
+            <label for="cm-max-pos">单市场仓位上限 (%)</label>
+            <input id="cm-max-pos" type="number" min="1" max="25" step="0.5" value="5" required />
+          </div>
+          <div class="field">
+            <label for="cm-delay">最大允许延迟 (秒)</label>
+            <input id="cm-delay" type="number" min="10" max="600" value="60" required />
+          </div>
+          <div class="field">
+            <label for="cm-slippage">最大容忍滑点 (价格点数, 如 0.025)</label>
+            <input id="cm-slippage" type="number" min="0.005" max="0.08" step="0.005" value="0.025" required />
+          </div>
+          <div class="field">
+            <label for="cm-sl">单笔止损比例 (如 0.30 = 30%)</label>
+            <input id="cm-sl" type="number" min="0.10" max="0.60" step="0.05" value="0.30" required />
+          </div>
+          <div class="field">
+            <label for="cm-dd">组合最大回撤熔断线 (如 0.15 = 15%)</label>
+            <input id="cm-dd" type="number" min="0.05" max="0.40" step="0.01" value="0.15" required />
+          </div>
+          <div class="field">
+            <label for="cm-interval">AI 自动复盘周期 (小时)</label>
+            <input id="cm-interval" type="number" min="0.5" max="168" step="0.5" value="4" required />
+          </div>
+          <div class="field">
+            <label for="cm-avoid">避开板块 (逗号分隔，如 Crypto,Sports)</label>
+            <input id="cm-avoid" type="text" placeholder="Crypto" />
+          </div>
+          <div class="field field-full checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="cm-auto-apply" checked />
+              允许 AI 每 4 小时复盘后自动调整参数或停止跟单（取消勾选则仅给建议待人工采纳）
+            </label>
+          </div>
+          <div class="actions field-full" style="justify-content:flex-end;">
+            <button type="submit" id="cm-submit-btn" class="btn btn-primary">确认保存并启动模拟跟单</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=3"></script>
+</body>
+</html>

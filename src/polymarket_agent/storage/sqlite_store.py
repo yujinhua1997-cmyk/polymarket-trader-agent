@@ -1,0 +1,1113 @@
+"""SQLite storage for trade caching, trader snapshots, and LLM observability traces."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+from polymarket_agent.models import Trade, TraderResearchReport
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS trades_cache (
+    trade_id TEXT PRIMARY KEY,
+    address TEXT NOT NULL,
+    condition_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    market_title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    size REAL NOT NULL,
+    usdc_value REAL NOT NULL,
+    timestamp INTEGER NOT NULL,
+    market_liquidity_usd REAL NOT NULL DEFAULT 0.0,
+    tx_hash TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_trades_address_ts
+    ON trades_cache (address, timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS markets_cache (
+    condition_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    liquidity_usd REAL NOT NULL,
+    volume_usd REAL NOT NULL,
+    closed INTEGER NOT NULL,
+    raw_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trader_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    copyability_score REAL NOT NULL,
+    llm_verdict TEXT,
+    report_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reports_address_created
+    ON trader_reports (address, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS llm_traces (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_type TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    model TEXT NOT NULL,
+    messages_json TEXT NOT NULL,
+    response_text TEXT,
+    prompt_tokens INTEGER DEFAULT 0,
+    completion_tokens INTEGER DEFAULT 0,
+    total_tokens INTEGER DEFAULT 0,
+    latency_ms INTEGER DEFAULT 0,
+    error TEXT,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS research_tasks (
+    task_id TEXT PRIMARY KEY,
+    task_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_node TEXT NOT NULL DEFAULT 'init',
+    progress_current INTEGER NOT NULL DEFAULT 0,
+    progress_total INTEGER NOT NULL DEFAULT 0,
+    params_json TEXT NOT NULL,
+    checkpoint_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_created
+    ON research_tasks (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    node TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_events_task_id
+    ON task_events (task_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS copy_subscriptions (
+    sub_id TEXT PRIMARY KEY,
+    address TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'live',
+    demo_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    allocation_usd REAL NOT NULL,
+    max_position_pct REAL NOT NULL,
+    max_delay_seconds INTEGER NOT NULL,
+    max_slippage_cents REAL NOT NULL,
+    stop_loss_pct REAL NOT NULL,
+    max_drawdown_stop_pct REAL NOT NULL,
+    avoid_categories_json TEXT NOT NULL DEFAULT '[]',
+    auto_apply_ai INTEGER NOT NULL DEFAULT 1,
+    review_interval_hours REAL NOT NULL DEFAULT 4.0,
+    baseline_metrics_json TEXT NOT NULL DEFAULT '{}',
+    cash_usd REAL NOT NULL,
+    equity_usd REAL NOT NULL,
+    realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+    unrealized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+    peak_equity_usd REAL NOT NULL,
+    max_drawdown_pct REAL NOT NULL DEFAULT 0.0,
+    sim_step_count INTEGER NOT NULL DEFAULT 0,
+    last_synced_ts INTEGER NOT NULL DEFAULT 0,
+    last_review_at INTEGER NOT NULL DEFAULT 0,
+    next_review_at INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_copy_subs_status_next_review
+    ON copy_subscriptions (status, next_review_at ASC);
+
+CREATE TABLE IF NOT EXISTS copy_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id TEXT NOT NULL,
+    source_trade_id TEXT NOT NULL,
+    condition_id TEXT NOT NULL,
+    market_title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    side TEXT NOT NULL,
+    trader_price REAL NOT NULL,
+    sim_fill_price REAL NOT NULL,
+    slippage_cents REAL NOT NULL,
+    shares REAL NOT NULL,
+    notional_usd REAL NOT NULL,
+    status TEXT NOT NULL,
+    skip_reason TEXT NOT NULL DEFAULT '',
+    pnl_usd REAL NOT NULL DEFAULT 0.0,
+    trade_ts INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(sub_id, source_trade_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_copy_orders_sub_ts
+    ON copy_orders (sub_id, trade_ts DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS copy_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    drift_signals_json TEXT NOT NULL DEFAULT '[]',
+    before_params_json TEXT NOT NULL DEFAULT '{}',
+    recommended_params_json TEXT NOT NULL DEFAULT '{}',
+    after_params_json TEXT NOT NULL DEFAULT '{}',
+    applied INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT '',
+    token_usage_json TEXT NOT NULL DEFAULT '{}',
+    metrics_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_copy_reviews_sub_created
+    ON copy_reviews (sub_id, created_at DESC, id DESC);
+"""
+
+
+class SQLiteStore:
+    """基于本地 SQLite 的轻量级持久化仓库（交易缓存、研报快照、LLM 追踪日志）。"""
+
+    def __init__(self, db_path: Path | str) -> None:
+        """初始化数据库连接并确保所需数据表与索引已创建。
+
+        Args:
+            db_path: SQLite 文件路径，传入 `":memory:"` 时使用内存数据库。
+        """
+        self.db_path = Path(db_path)
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    @contextlib.contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """创建启用 `sqlite3.Row` 的 SQLite 连接上下文，自动提交事务并在退出时关闭连接。"""
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        """执行建表 DDL 脚本，幂等初始化全部表结构与索引。"""
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    def upsert_trades(self, trades: list[Trade]) -> int:
+        """批量写入或覆盖交易员的历史成交流水缓存。
+
+        Args:
+            trades: 待入库的 `Trade` 列表。
+
+        Returns:
+            成功写入的记录条数。
+        """
+        if not trades:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO trades_cache (
+            trade_id, address, condition_id, asset_id, market_title,
+            category, outcome, side, price, size, usdc_value,
+            timestamp, market_liquidity_usd, tx_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        rows = [
+            (
+                t.trade_id,
+                t.address.lower(),
+                t.condition_id,
+                t.asset_id,
+                t.market_title,
+                t.category,
+                t.outcome,
+                t.side,
+                t.price,
+                t.size,
+                t.usdc_value,
+                t.timestamp,
+                t.market_liquidity_usd,
+                t.tx_hash,
+            )
+            for t in trades
+        ]
+        with self._connect() as conn:
+            conn.executemany(sql, rows)
+        return len(rows)
+
+    def get_trades(self, address: str) -> list[Trade]:
+        """按时间升序读取指定钱包地址的本地缓存成交记录。
+
+        Args:
+            address: 钱包地址（不区分大小写）。
+
+        Returns:
+            该地址对应的 `Trade` 列表。
+        """
+        sql = """
+        SELECT * FROM trades_cache
+        WHERE address = ?
+        ORDER BY timestamp ASC
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (address.lower(),)).fetchall()
+        return [
+            Trade(
+                trade_id=row["trade_id"],
+                address=row["address"],
+                condition_id=row["condition_id"],
+                asset_id=row["asset_id"],
+                market_title=row["market_title"],
+                category=row["category"],
+                outcome=row["outcome"],
+                side=row["side"],
+                price=row["price"],
+                size=row["size"],
+                usdc_value=row["usdc_value"],
+                timestamp=row["timestamp"],
+                market_liquidity_usd=row["market_liquidity_usd"],
+                tx_hash=row["tx_hash"],
+            )
+            for row in rows
+        ]
+
+    def upsert_market(
+        self,
+        condition_id: str,
+        title: str,
+        category: str,
+        liquidity_usd: float,
+        volume_usd: float,
+        closed: bool,
+        raw_data: dict[str, Any],
+    ) -> None:
+        """写入或刷新单个预测市场的 Gamma 元数据缓存。
+
+        Args:
+            condition_id: 市场唯一标识。
+            title: 市场问题标题。
+            category: 所属板块分类（如 Macro / Politics / Crypto）。
+            liquidity_usd: 市场流动性（美元）。
+            volume_usd: 累计成交量（美元）。
+            closed: 是否已结算关闭。
+            raw_data: 接口返回的原始 JSON 字典。
+        """
+        sql = """
+        INSERT OR REPLACE INTO markets_cache (
+            condition_id, title, category, liquidity_usd,
+            volume_usd, closed, raw_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            conn.execute(
+                sql,
+                (
+                    condition_id,
+                    title,
+                    category,
+                    liquidity_usd,
+                    volume_usd,
+                    1 if closed else 0,
+                    json.dumps(raw_data, ensure_ascii=False),
+                    int(time.time()),
+                ),
+            )
+
+    def get_market(self, condition_id: str, max_age_seconds: int = 3600) -> dict[str, Any] | None:
+        """读取未过期的市场元数据缓存；若不存在或超过 TTL 则返回 `None`。
+
+        Args:
+            condition_id: 市场唯一标识。
+            max_age_seconds: 缓存有效期（秒），默认 3600 秒（1 小时）。
+
+        Returns:
+            命中且未过期时返回市场信息字典，否则返回 `None`。
+        """
+        sql = "SELECT * FROM markets_cache WHERE condition_id = ?"
+        with self._connect() as conn:
+            row = conn.execute(sql, (condition_id,)).fetchone()
+        if not row:
+            return None
+        if int(time.time()) - int(row["updated_at"]) > max_age_seconds:
+            return None
+        return {
+            "condition_id": row["condition_id"],
+            "title": row["title"],
+            "category": row["category"],
+            "liquidity_usd": float(row["liquidity_usd"]),
+            "volume_usd": float(row["volume_usd"]),
+            "closed": bool(row["closed"]),
+            "raw": json.loads(row["raw_json"]),
+        }
+
+    def save_report(self, report: TraderResearchReport) -> int:
+        """持久化保存一份交易员体检报告快照。
+
+        Args:
+            report: 已完成的 `TraderResearchReport` 报告对象。
+
+        Returns:
+            新插入记录的自增主键 ID。
+        """
+        sql = """
+        INSERT INTO trader_reports (
+            address, tag, copyability_score, llm_verdict, report_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """
+        llm_verdict = report.llm_profile.verdict if report.llm_profile else None
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    report.address.lower(),
+                    report.metrics.filter_verdict.tag,
+                    report.metrics.copyability_score,
+                    llm_verdict,
+                    json.dumps(report.to_dict(), ensure_ascii=False),
+                    report.analyzed_at,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_recent_reports(self, limit: int = 20) -> list[dict[str, Any]]:
+        """按时间倒序列出最近保存的体检报告摘要。
+
+        Args:
+            limit: 返回条数上限，默认 20 条。
+
+        Returns:
+            包含报告 ID、地址、风控标签、评分与 LLM 结论的字典列表。
+        """
+        sql = """
+        SELECT id, address, tag, copyability_score, llm_verdict, created_at
+        FROM trader_reports
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def log_llm_trace(
+        self,
+        *,
+        trace_type: str,
+        prompt_version: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        response_text: str | None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+        latency_ms: int = 0,
+        error: str | None = None,
+    ) -> int:
+        """记录单次 LLM 调用的全链路观测日志（输入、输出、Token、耗时与报错）。
+
+        Args:
+            trace_type: 业务调用类型（如 `trader_profiler`）。
+            prompt_version: 本次使用的 Prompt 模板版本号。
+            model: 模型名称。
+            messages: 发送给模型的完整消息数组。
+            response_text: 模型返回的原始文本，失败时为 `None`。
+            prompt_tokens: 输入 Token 数。
+            completion_tokens: 输出 Token 数。
+            total_tokens: 总 Token 数。
+            latency_ms: 请求总耗时（毫秒）。
+            error: 异常错误信息（成功时为 `None`）。
+
+        Returns:
+            新插入日志记录的自增主键 ID。
+        """
+        sql = """
+        INSERT INTO llm_traces (
+            trace_type, prompt_version, model, messages_json,
+            response_text, prompt_tokens, completion_tokens,
+            total_tokens, latency_ms, error, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    trace_type,
+                    prompt_version,
+                    model,
+                    json.dumps(messages, ensure_ascii=False),
+                    response_text,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    latency_ms,
+                    error,
+                    int(time.time()),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def count_llm_traces(self) -> int:
+        """统计 `llm_traces` 表中已记录的 LLM 调用总次数。"""
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM llm_traces").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_report_by_id(self, report_id: int) -> dict[str, Any] | None:
+        """按主键 ID 读取单份完整交易员体检报告 JSON。
+
+        Args:
+            report_id: `trader_reports` 表的自增主键 ID。
+
+        Returns:
+            包含报告元信息与反序列化后 `report` 字典的对象；不存在时返回 `None`。
+        """
+        sql = "SELECT * FROM trader_reports WHERE id = ?"
+        with self._connect() as conn:
+            row = conn.execute(sql, (report_id,)).fetchone()
+        if not row:
+            return None
+        return {
+            "id": int(row["id"]),
+            "address": row["address"],
+            "tag": row["tag"],
+            "copyability_score": float(row["copyability_score"]),
+            "llm_verdict": row["llm_verdict"],
+            "created_at": int(row["created_at"]),
+            "report": json.loads(row["report_json"]),
+        }
+
+    def list_llm_traces(self, limit: int = 30) -> list[dict[str, Any]]:
+        """按时间倒序列出最近的 LLM 调用追踪记录摘要，便于在页面监控 Token 与耗时。
+
+        Args:
+            limit: 返回条数上限，默认 30 条。
+
+        Returns:
+            包含模型名、Prompt 版本、Token 数、耗时与错误状态的字典列表。
+        """
+        sql = """
+        SELECT id, trace_type, prompt_version, model,
+               prompt_tokens, completion_tokens, total_tokens,
+               latency_ms, error, created_at
+        FROM llm_traces
+        ORDER BY id DESC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_task(
+        self,
+        *,
+        task_id: str,
+        task_type: str,
+        title: str,
+        params: dict[str, Any],
+        status: str = "pending",
+        current_node: str = "init",
+    ) -> None:
+        """在 `research_tasks` 表中创建一条新的异步调研长任务记录。
+
+        Args:
+            task_id: 全局唯一任务 ID。
+            task_type: 任务类型（如 `batch_scan` 或 `single_inspect`）。
+            title: 展示给用户的任务标题。
+            params: 任务初始请求参数字典。
+            status: 初始状态，默认为 `pending`。
+            current_node: 工作流当前所处节点名。
+        """
+        now = int(time.time())
+        sql = """
+        INSERT INTO research_tasks (
+            task_id, task_type, title, status, current_node,
+            progress_current, progress_total, params_json,
+            checkpoint_json, result_json, error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 0, 0, ?, '{}', NULL, NULL, ?, ?)
+        """
+        with self._connect() as conn:
+            conn.execute(
+                sql,
+                (
+                    task_id,
+                    task_type,
+                    title,
+                    status,
+                    current_node,
+                    json.dumps(params, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+
+    def update_task(
+        self,
+        task_id: str,
+        *,
+        status: str | None = None,
+        current_node: str | None = None,
+        progress_current: int | None = None,
+        progress_total: int | None = None,
+        checkpoint: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        """增量更新异步任务状态、工作流节点进度、Checkpoint 快照或最终结果。
+
+        Args:
+            task_id: 目标任务 ID。
+            status: 新状态（`pending/running/waiting_review/completed/failed/cancelled`）。
+            current_node: 当前执行的工作流节点名称。
+            progress_current: 当前已完成子项计数。
+            progress_total: 子项总数。
+            checkpoint: 工作流状态机快照字典，用于人工介入恢复与断点续跑。
+            result: 最终结构化输出字典。
+            error: 失败时的异常信息。
+        """
+        updates: list[str] = ["updated_at = ?"]
+        values: list[Any] = [int(time.time())]
+
+        if status is not None:
+            updates.append("status = ?")
+            values.append(status)
+        if current_node is not None:
+            updates.append("current_node = ?")
+            values.append(current_node)
+        if progress_current is not None:
+            updates.append("progress_current = ?")
+            values.append(progress_current)
+        if progress_total is not None:
+            updates.append("progress_total = ?")
+            values.append(progress_total)
+        if checkpoint is not None:
+            updates.append("checkpoint_json = ?")
+            values.append(json.dumps(checkpoint, ensure_ascii=False))
+        if result is not None:
+            updates.append("result_json = ?")
+            values.append(json.dumps(result, ensure_ascii=False))
+        if error is not None:
+            updates.append("error = ?")
+            values.append(error)
+
+        values.append(task_id)
+        sql = f"UPDATE research_tasks SET {', '.join(updates)} WHERE task_id = ?"
+        with self._connect() as conn:
+            conn.execute(sql, values)
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        """查询单个异步任务的完整状态、Checkpoint 快照与执行结果。
+
+        Args:
+            task_id: 任务 ID。
+
+        Returns:
+            反序列化后的任务详情字典；若不存在返回 `None`。
+        """
+        sql = "SELECT * FROM research_tasks WHERE task_id = ?"
+        with self._connect() as conn:
+            row = conn.execute(sql, (task_id,)).fetchone()
+        if not row:
+            return None
+        return {
+            "task_id": row["task_id"],
+            "task_type": row["task_type"],
+            "title": row["title"],
+            "status": row["status"],
+            "current_node": row["current_node"],
+            "progress_current": int(row["progress_current"]),
+            "progress_total": int(row["progress_total"]),
+            "params": json.loads(row["params_json"]),
+            "checkpoint": json.loads(row["checkpoint_json"] or "{}"),
+            "result": json.loads(row["result_json"]) if row["result_json"] else None,
+            "error": row["error"],
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def list_tasks(self, limit: int = 30) -> list[dict[str, Any]]:
+        """按创建时间倒序列出历史异步任务摘要（不含大体积 checkpoint 详情）。
+
+        Args:
+            limit: 返回条数上限。
+
+        Returns:
+            任务摘要字典列表。
+        """
+        sql = """
+        SELECT task_id, task_type, title, status, current_node,
+               progress_current, progress_total, error, created_at, updated_at
+        FROM research_tasks
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def append_task_event(
+        self,
+        *,
+        task_id: str,
+        event_type: str,
+        message: str,
+        node: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """追加一条异步任务进度事件，同时持久化到 SQLite 供 SSE 断线重连回放。
+
+        Args:
+            task_id: 所属任务 ID。
+            event_type: 事件类型（如 `node_enter`、`progress`、`waiting_review`、`completed`）。
+            message: 面向用户的可读进度文案。
+            node: 关联的工作流节点名称。
+            payload: 附带结构化数据字典。
+
+        Returns:
+            包含自增事件 `id` 与完整字段的事件字典。
+        """
+        now = int(time.time())
+        body = payload or {}
+        sql = """
+        INSERT INTO task_events (task_id, event_type, node, message, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (task_id, event_type, node, message, json.dumps(body, ensure_ascii=False), now),
+            )
+            event_id = int(cur.lastrowid)
+        return {
+            "id": event_id,
+            "task_id": task_id,
+            "event_type": event_type,
+            "node": node,
+            "message": message,
+            "payload": body,
+            "created_at": now,
+        }
+
+    def list_task_events(self, task_id: str, after_id: int = 0) -> list[dict[str, Any]]:
+        """按事件 ID 升序读取某任务的增量进度事件，支持 SSE 断线续传。
+
+        Args:
+            task_id: 任务 ID。
+            after_id: 仅返回 `id > after_id` 的新事件。
+
+        Returns:
+            事件字典列表。
+        """
+        sql = """
+        SELECT id, task_id, event_type, node, message, payload_json, created_at
+        FROM task_events
+        WHERE task_id = ? AND id > ?
+        ORDER BY id ASC
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (task_id, after_id)).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "task_id": r["task_id"],
+                "event_type": r["event_type"],
+                "node": r["node"],
+                "message": r["message"],
+                "payload": json.loads(r["payload_json"] or "{}"),
+                "created_at": int(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    # ---------- 智能模拟跟单（Paper Copy-Trading）持久化 ----------
+
+    @staticmethod
+    def _row_to_subscription(row: sqlite3.Row) -> dict[str, Any]:
+        """将 `copy_subscriptions` 表行转换为结构化字典并反序列化 JSON 字段。"""
+        return {
+            "sub_id": row["sub_id"],
+            "address": row["address"],
+            "display_name": row["display_name"],
+            "source": row["source"],
+            "demo_key": row["demo_key"],
+            "status": row["status"],
+            "allocation_usd": float(row["allocation_usd"]),
+            "max_position_pct": float(row["max_position_pct"]),
+            "max_delay_seconds": int(row["max_delay_seconds"]),
+            "max_slippage_cents": float(row["max_slippage_cents"]),
+            "stop_loss_pct": float(row["stop_loss_pct"]),
+            "max_drawdown_stop_pct": float(row["max_drawdown_stop_pct"]),
+            "avoid_categories": json.loads(row["avoid_categories_json"] or "[]"),
+            "auto_apply_ai": bool(row["auto_apply_ai"]),
+            "review_interval_hours": float(row["review_interval_hours"]),
+            "baseline_metrics": json.loads(row["baseline_metrics_json"] or "{}"),
+            "cash_usd": float(row["cash_usd"]),
+            "equity_usd": float(row["equity_usd"]),
+            "realized_pnl_usd": float(row["realized_pnl_usd"]),
+            "unrealized_pnl_usd": float(row["unrealized_pnl_usd"]),
+            "peak_equity_usd": float(row["peak_equity_usd"]),
+            "max_drawdown_pct": float(row["max_drawdown_pct"]),
+            "sim_step_count": int(row["sim_step_count"]),
+            "last_synced_ts": int(row["last_synced_ts"]),
+            "last_review_at": int(row["last_review_at"]),
+            "next_review_at": int(row["next_review_at"]),
+            "stop_reason": row["stop_reason"] or "",
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def create_copy_subscription(self, sub: dict[str, Any]) -> dict[str, Any]:
+        """新增一条智能模拟跟单订阅配置并初始化模拟资金账本。
+
+        Args:
+            sub: 包含 `sub_id`、交易员地址、资金与风控参数的字典。
+
+        Returns:
+            持久化后的订阅记录字典。
+        """
+        now = int(time.time())
+        interval_sec = max(60, int(float(sub.get("review_interval_hours", 4.0)) * 3600))
+        allocation = float(sub["allocation_usd"])
+        sql = """
+        INSERT INTO copy_subscriptions (
+            sub_id, address, display_name, source, demo_key, status,
+            allocation_usd, max_position_pct, max_delay_seconds, max_slippage_cents,
+            stop_loss_pct, max_drawdown_stop_pct, avoid_categories_json,
+            auto_apply_ai, review_interval_hours, baseline_metrics_json,
+            cash_usd, equity_usd, realized_pnl_usd, unrealized_pnl_usd,
+            peak_equity_usd, max_drawdown_pct, sim_step_count,
+            last_synced_ts, last_review_at, next_review_at, stop_reason,
+            created_at, updated_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, 0.0, 0.0,
+            ?, 0.0, 0,
+            ?, 0, ?, '',
+            ?, ?
+        )
+        """
+        with self._connect() as conn:
+            conn.execute(
+                sql,
+                (
+                    sub["sub_id"],
+                    sub["address"].lower(),
+                    sub["display_name"],
+                    sub.get("source", "live"),
+                    sub.get("demo_key", ""),
+                    sub.get("status", "active"),
+                    allocation,
+                    float(sub.get("max_position_pct", 5.0)),
+                    int(sub.get("max_delay_seconds", 60)),
+                    float(sub.get("max_slippage_cents", 0.025)),
+                    float(sub.get("stop_loss_pct", 0.30)),
+                    float(sub.get("max_drawdown_stop_pct", 0.15)),
+                    json.dumps(sub.get("avoid_categories") or [], ensure_ascii=False),
+                    1 if sub.get("auto_apply_ai", True) else 0,
+                    float(sub.get("review_interval_hours", 4.0)),
+                    json.dumps(sub.get("baseline_metrics") or {}, ensure_ascii=False),
+                    allocation,
+                    allocation,
+                    allocation,
+                    int(sub.get("last_synced_ts", now)),
+                    int(sub.get("next_review_at", now + interval_sec)),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_copy_subscription(sub["sub_id"]) or sub
+
+    def get_copy_subscription(self, sub_id: str) -> dict[str, Any] | None:
+        """按 `sub_id` 查询单条模拟跟单订阅详情。"""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM copy_subscriptions WHERE sub_id = ?", (sub_id,)).fetchone()
+        return self._row_to_subscription(row) if row else None
+
+    def list_copy_subscriptions(self, status: str | None = None) -> list[dict[str, Any]]:
+        """列出模拟跟单订阅列表，可按状态（`active/paused/stopped`）过滤。
+
+        Args:
+            status: 可选状态过滤值；为 `None` 时返回全部记录。
+
+        Returns:
+            按创建时间倒序排列的订阅字典列表。
+        """
+        if status:
+            sql = """
+            SELECT s.*,
+                   (SELECT COUNT(*) FROM copy_orders o WHERE o.sub_id = s.sub_id) AS orders_count,
+                   (SELECT COUNT(*) FROM copy_reviews r WHERE r.sub_id = s.sub_id) AS reviews_count
+            FROM copy_subscriptions s
+            WHERE s.status = ?
+            ORDER BY s.created_at DESC
+            """
+            params: tuple[Any, ...] = (status,)
+        else:
+            sql = """
+            SELECT s.*,
+                   (SELECT COUNT(*) FROM copy_orders o WHERE o.sub_id = s.sub_id) AS orders_count,
+                   (SELECT COUNT(*) FROM copy_reviews r WHERE r.sub_id = s.sub_id) AS reviews_count
+            FROM copy_subscriptions s
+            ORDER BY s.created_at DESC
+            """
+            params = ()
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            item = self._row_to_subscription(r)
+            item["orders_count"] = int(r["orders_count"])
+            item["reviews_count"] = int(r["reviews_count"])
+            results.append(item)
+        return results
+
+    def list_due_copy_subscriptions(self, now_ts: int | None = None) -> list[dict[str, Any]]:
+        """查询已到 4 小时 AI 复盘时间的活跃（`active`）模拟跟单列表。
+
+        Args:
+            now_ts: 基准 Unix 时间戳；未传时取当前系统时间。
+
+        Returns:
+            所有满足 `status = 'active'` 且 `next_review_at <= now_ts` 的订阅列表。
+        """
+        ts = now_ts if now_ts is not None else int(time.time())
+        sql = """
+        SELECT * FROM copy_subscriptions
+        WHERE status = 'active' AND next_review_at <= ?
+        ORDER BY next_review_at ASC
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (ts,)).fetchall()
+        return [self._row_to_subscription(r) for r in rows]
+
+    def update_copy_subscription(self, sub_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        """按需增量更新模拟跟单的参数、账本净值、状态或下次复盘时间。
+
+        Args:
+            sub_id: 目标订阅 ID。
+            fields: 要更新的字段键值对字典。
+
+        Returns:
+            更新后的完整订阅记录；若不存在返回 `None`。
+        """
+        if not fields:
+            return self.get_copy_subscription(sub_id)
+        allowed_json = {
+            "avoid_categories": "avoid_categories_json",
+            "baseline_metrics": "baseline_metrics_json",
+        }
+        allowed_direct = {
+            "display_name",
+            "status",
+            "allocation_usd",
+            "max_position_pct",
+            "max_delay_seconds",
+            "max_slippage_cents",
+            "stop_loss_pct",
+            "max_drawdown_stop_pct",
+            "auto_apply_ai",
+            "review_interval_hours",
+            "cash_usd",
+            "equity_usd",
+            "realized_pnl_usd",
+            "unrealized_pnl_usd",
+            "peak_equity_usd",
+            "max_drawdown_pct",
+            "sim_step_count",
+            "last_synced_ts",
+            "last_review_at",
+            "next_review_at",
+            "stop_reason",
+        }
+        updates: list[str] = ["updated_at = ?"]
+        values: list[Any] = [int(time.time())]
+
+        for key, val in fields.items():
+            if key in allowed_json:
+                updates.append(f"{allowed_json[key]} = ?")
+                values.append(json.dumps(val, ensure_ascii=False))
+            elif key in allowed_direct:
+                updates.append(f"{key} = ?")
+                if key == "auto_apply_ai":
+                    values.append(1 if val else 0)
+                else:
+                    values.append(val)
+
+        values.append(sub_id)
+        sql = f"UPDATE copy_subscriptions SET {', '.join(updates)} WHERE sub_id = ?"
+        with self._connect() as conn:
+            conn.execute(sql, values)
+        return self.get_copy_subscription(sub_id)
+
+    def insert_copy_order(self, order: dict[str, Any]) -> bool:
+        """幂等插入一条模拟跟单成交或拦截记录（按 `sub_id + source_trade_id` 去重）。
+
+        Args:
+            order: 模拟跟单订单字段字典。
+
+        Returns:
+            成功新插入返回 `True`，重复忽略返回 `False`。
+        """
+        sql = """
+        INSERT OR IGNORE INTO copy_orders (
+            sub_id, source_trade_id, condition_id, market_title, category,
+            outcome, side, trader_price, sim_fill_price, slippage_cents,
+            shares, notional_usd, status, skip_reason, pnl_usd, trade_ts, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    order["sub_id"],
+                    order["source_trade_id"],
+                    order["condition_id"],
+                    order["market_title"],
+                    order.get("category", "Unknown"),
+                    order.get("outcome", "Yes"),
+                    order.get("side", "BUY"),
+                    float(order["trader_price"]),
+                    float(order["sim_fill_price"]),
+                    float(order.get("slippage_cents", 0.0)),
+                    float(order.get("shares", 0.0)),
+                    float(order.get("notional_usd", 0.0)),
+                    order["status"],
+                    order.get("skip_reason", ""),
+                    float(order.get("pnl_usd", 0.0)),
+                    int(order["trade_ts"]),
+                    int(time.time()),
+                ),
+            )
+            return cur.rowcount > 0
+
+    def list_copy_orders(self, sub_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        """按成交时间倒序列出指定模拟跟单账户的成交与拦截明细。
+
+        Args:
+            sub_id: 订阅 ID。
+            limit: 返回条数上限。
+
+        Returns:
+            模拟跟单记录字典列表。
+        """
+        sql = """
+        SELECT * FROM copy_orders
+        WHERE sub_id = ?
+        ORDER BY trade_ts DESC, id DESC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (sub_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_copy_review(self, review: dict[str, Any]) -> int:
+        """持久化保存一次 AI 4 小时复盘评估结论与参数调整快照。
+
+        Args:
+            review: 复盘结论、漂移信号、前后参数快照与模型消耗字典。
+
+        Returns:
+            新插入复盘记录的自增 ID。
+        """
+        sql = """
+        INSERT INTO copy_reviews (
+            sub_id, trigger_type, action, summary,
+            drift_signals_json, before_params_json, recommended_params_json,
+            after_params_json, applied, model, token_usage_json,
+            metrics_snapshot_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    review["sub_id"],
+                    review.get("trigger_type", "scheduled_4h"),
+                    review["action"],
+                    review["summary"],
+                    json.dumps(review.get("drift_signals") or [], ensure_ascii=False),
+                    json.dumps(review.get("before_params") or {}, ensure_ascii=False),
+                    json.dumps(review.get("recommended_params") or {}, ensure_ascii=False),
+                    json.dumps(review.get("after_params") or {}, ensure_ascii=False),
+                    1 if review.get("applied") else 0,
+                    review.get("model", ""),
+                    json.dumps(review.get("token_usage") or {}, ensure_ascii=False),
+                    json.dumps(review.get("metrics_snapshot") or {}, ensure_ascii=False),
+                    int(time.time()),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_copy_reviews(self, sub_id: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+        """按时间倒序列出 AI 4 小时复盘历史记录（可指定单订阅或查全局）。
+
+        Args:
+            sub_id: 可选订阅 ID；为 `None` 时返回全局最新复盘记录。
+            limit: 返回条数上限。
+
+        Returns:
+            反序列化 JSON 后的复盘记录字典列表。
+        """
+        if sub_id:
+            sql = "SELECT * FROM copy_reviews WHERE sub_id = ? ORDER BY created_at DESC, id DESC LIMIT ?"
+            params: tuple[Any, ...] = (sub_id, limit)
+        else:
+            sql = "SELECT * FROM copy_reviews ORDER BY created_at DESC, id DESC LIMIT ?"
+            params = (limit,)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            results.append(
+                {
+                    "id": int(r["id"]),
+                    "sub_id": r["sub_id"],
+                    "trigger_type": r["trigger_type"],
+                    "action": r["action"],
+                    "summary": r["summary"],
+                    "drift_signals": json.loads(r["drift_signals_json"] or "[]"),
+                    "before_params": json.loads(r["before_params_json"] or "{}"),
+                    "recommended_params": json.loads(r["recommended_params_json"] or "{}"),
+                    "after_params": json.loads(r["after_params_json"] or "{}"),
+                    "applied": bool(r["applied"]),
+                    "model": r["model"],
+                    "token_usage": json.loads(r["token_usage_json"] or "{}"),
+                    "metrics_snapshot": json.loads(r["metrics_snapshot_json"] or "{}"),
+                    "created_at": int(r["created_at"]),
+                }
+            )
+        return results
+
+    def mark_copy_review_applied(self, review_id: int, after_params: dict[str, Any]) -> None:
+        """将某条待人工确认的 AI 复盘建议标记为已采纳并记录生效参数。
+
+        Args:
+            review_id: `copy_reviews` 表主键 ID。
+            after_params: 采纳后实际生效的参数字典。
+        """
+        sql = "UPDATE copy_reviews SET applied = 1, after_params_json = ? WHERE id = ?"
+        with self._connect() as conn:
+            conn.execute(sql, (json.dumps(after_params, ensure_ascii=False), review_id))

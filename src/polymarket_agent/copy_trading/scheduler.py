@@ -1,0 +1,100 @@
+"""每 4 小时自动复盘后台守护调度器（驱动 DeepSeek 定期巡检所有活跃模拟跟单）。"""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from polymarket_agent.copy_trading.engine import CopyTradingEngine
+
+
+class CopyReviewScheduler:
+    """周期性检查到期的活跃模拟跟单并触发 4 小时 AI 复盘的后台线程调度器。"""
+
+    def __init__(
+        self,
+        engine: CopyTradingEngine,
+        *,
+        poll_interval_seconds: float = 30.0,
+        use_deepseek: bool = True,
+    ) -> None:
+        """初始化 4 小时复盘调度器。
+
+        Args:
+            engine: `CopyTradingEngine` 业务引擎实例。
+            poll_interval_seconds: 后台检查 SQLite `next_review_at` 的轮询间隔（秒），默认 30 秒。
+            use_deepseek: 定时复盘触发时是否优先调用真实 DeepSeek API。
+        """
+        self.engine = engine
+        self.poll_interval_seconds = max(1.0, poll_interval_seconds)
+        self.use_deepseek = use_deepseek
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._last_tick_at: int = 0
+        self._total_auto_reviews: int = 0
+        self._last_error: str = ""
+
+    def start(self) -> None:
+        """启动后台守护线程（幂等操作，重复调用不会创建多个线程）。"""
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="pm-copy-4h-scheduler",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        """发送停止信号并优雅结束后台巡检线程。"""
+        self._stop_event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def run_due_once(self, now_ts: int | None = None) -> list[dict[str, Any]]:
+        """立即检查并执行当前所有已到复盘时间的活跃模拟跟单（便于测试与手动触发）。
+
+        Args:
+            now_ts: 可选指定基准时间戳（秒）；未传时取当前系统时间。
+
+        Returns:
+            本次实际触发并完成的复盘结果列表。
+        """
+        self._last_tick_at = now_ts if now_ts is not None else int(time.time())
+        due_subs = self.engine.store.list_due_copy_subscriptions(now_ts=self._last_tick_at)
+        executed: list[dict[str, Any]] = []
+        for sub in due_subs:
+            if self._stop_event.is_set():
+                break
+            try:
+                res = self.engine.run_ai_review(
+                    sub["sub_id"],
+                    trigger_type="scheduled_4h",
+                    use_deepseek=self.use_deepseek,
+                    sync_before_review=True,
+                    demo_scenario="normal",
+                )
+                self._total_auto_reviews += 1
+                self._last_error = ""
+                executed.append(res)
+            except Exception as exc:
+                self._last_error = f"{sub['sub_id']}: {exc}"
+        return executed
+
+    def _run_loop(self) -> None:
+        """调度器主循环：每轮检查到期订阅，随后可中断休眠 `poll_interval_seconds` 秒。"""
+        while not self._stop_event.is_set():
+            self.run_due_once()
+            self._stop_event.wait(timeout=self.poll_interval_seconds)
+
+    def get_status(self) -> dict[str, Any]:
+        """返回调度器实时健康状态，供前端展示每 4 小时自动复盘巡检指示灯。"""
+        return {
+            "running": bool(self._thread and self._thread.is_alive()),
+            "poll_interval_seconds": self.poll_interval_seconds,
+            "last_tick_at": self._last_tick_at,
+            "total_auto_reviews": self._total_auto_reviews,
+            "last_error": self._last_error,
+        }

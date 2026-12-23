@@ -1,0 +1,178 @@
+"""V1 批量海选工作流、Checkpoint 人工复核、取消控制及 Web HTTP/SSE 集成测试。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from polymarket_agent.config import AppConfig
+from polymarket_agent.storage.sqlite_store import SQLiteStore
+from polymarket_agent.web.server import create_web_server
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestV1WorkflowAndWeb(unittest.TestCase):
+    """验证 V1 异步任务调度、HITL Checkpoint 恢复、任务取消及 Web REST/SSE 接口。"""
+
+    def setUp(self) -> None:
+        """启动绑定随机空闲端口的临时 V1 Web 服务器与独立 SQLite 数据库。"""
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmpdir.name) / "v1_test.db"
+        self.config = AppConfig(
+            deepseek_api_key="",
+            db_path=self.db_path,
+            prompts_dir=PROJECT_ROOT / "prompts",
+        )
+        self.store = SQLiteStore(self.db_path)
+        self.server = create_web_server(
+            config=self.config,
+            host="127.0.0.1",
+            port=0,
+            store=self.store,
+            start_scheduler=False,
+        )
+        self.port = self.server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def tearDown(self) -> None:
+        """关闭测试服务器、线程池、复盘调度器并清理临时目录。"""
+        self.server.copy_scheduler.stop()
+        self.server.shutdown()
+        self.server.task_manager.shutdown()
+        self.server.server_close()
+        self._tmpdir.cleanup()
+
+    def _http_json(
+        self, path: str, method: str = "GET", body: dict[str, Any] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        """向临时测试服务器发送 HTTP JSON 请求并返回状态码与解析结果。"""
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def _wait_for_status(self, task_id: str, targets: set[str], timeout: float = 10.0) -> dict[str, Any]:
+        """轮询任务详情直至进入指定目标状态集合之一或超时失败。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            _, task = self._http_json(f"/api/tasks/{task_id}")
+            if task["status"] in targets:
+                return task
+            time.sleep(0.05)
+        self.fail(f"Task {task_id} did not reach {targets} within {timeout}s")
+
+    def test_static_dashboard_and_health_endpoint(self) -> None:
+        """验证首页 HTML、静态资源和 `/api/health` 接口均可正常返回。"""
+        with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as resp:
+            html = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("Polymarket 跟单交易员调研助手", html)
+
+        status, health = self._http_json("/api/health")
+        self.assertEqual(status, 200)
+        self.assertIn(health["version"], ("v1", "v2-copy"))
+        self.assertEqual(len(health["workflow_nodes"]), 5)
+        self.assertEqual(len(health["demo_cases"]), 6)
+
+    def test_batch_scan_hitl_checkpoint_sse_and_resume(self) -> None:
+        """验证批量海选完整闭环：异步提交 -> SSE 流 -> HITL 暂停 -> 勾选恢复 -> 输出组合对比研报。"""
+        status, created = self._http_json(
+            "/api/tasks/batch-scan",
+            method="POST",
+            body={
+                "user_goal": "帮我找适合 5000 美元、手动 60 秒延迟跟单的宏观与政治交易员",
+                "source": "demo_pool",
+                "candidate_limit": 6,
+                "sim_delay_seconds": 60,
+                "capital_usd": 5000,
+                "use_deepseek": False,
+                "require_human_review": True,
+                "simulate_pacing": False,
+            },
+        )
+        self.assertEqual(status, 202)
+        task_id = created["task_id"]
+
+        # 消费 SSE 流直至进入 waiting_review 并收到 task_snapshot
+        sse_events: list[str] = []
+        with urllib.request.urlopen(f"{self.base_url}/api/tasks/{task_id}/stream", timeout=10) as resp:
+            self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+            raw_sse = resp.read().decode("utf-8")
+            for line in raw_sse.splitlines():
+                if line.startswith("event: "):
+                    sse_events.append(line.removeprefix("event: ").strip())
+
+        self.assertIn("waiting_review", sse_events)
+        self.assertIn("task_snapshot", sse_events)
+
+        _, paused_task = self._http_json(f"/api/tasks/{task_id}")
+        self.assertEqual(paused_task["status"], "waiting_review")
+        self.assertEqual(paused_task["current_node"], "human_review")
+        rec_addrs = paused_task["checkpoint"]["recommended_addresses"]
+        self.assertEqual(len(rec_addrs), 2)
+
+        # 人工复核提交勾选地址，从 Checkpoint 恢复至节点 5
+        r_status, _ = self._http_json(
+            f"/api/tasks/{task_id}/review",
+            method="POST",
+            body={"selected_addresses": rec_addrs},
+        )
+        self.assertEqual(r_status, 202)
+
+        completed_task = self._wait_for_status(task_id, {"completed", "failed"})
+        self.assertEqual(completed_task["status"], "completed")
+        comp = completed_task["result"]["comparison"]
+        self.assertEqual(len(comp["recommended_allocation"]), 2)
+        self.assertTrue(comp["executive_summary"])
+
+    def test_cancel_waiting_review_task(self) -> None:
+        """验证处于 `waiting_review` 暂停状态的任务可以被用户正常取消。"""
+        _, created = self._http_json(
+            "/api/tasks/batch-scan",
+            method="POST",
+            body={
+                "source": "demo_pool",
+                "candidate_limit": 2,
+                "use_deepseek": False,
+                "require_human_review": True,
+                "simulate_pacing": False,
+            },
+        )
+        task_id = created["task_id"]
+        self._wait_for_status(task_id, {"waiting_review"})
+
+        status, cancelled = self._http_json(f"/api/tasks/{task_id}/cancel", method="POST")
+        self.assertEqual(status, 200)
+        self.assertEqual(cancelled["status"], "cancelled")
+
+    def test_single_inspect_async_endpoint_and_traces(self) -> None:
+        """验证单地址异步体检接口以及历史报告、LLM Trace 观测查询接口。"""
+        status, created = self._http_json(
+            "/api/tasks/single-inspect",
+            method="POST",
+            body={"demo_key": "swing_alpha", "sim_delay_seconds": 60, "use_deepseek": False},
+        )
+        self.assertEqual(status, 202)
+        done = self._wait_for_status(created["task_id"], {"completed", "failed"})
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["result"]["report"]["metrics"]["filter_verdict"]["tag"], "COPYABLE")
+
+        _, traces = self._http_json("/api/traces")
+        self.assertGreaterEqual(len(traces["traces"]), 1)
+        _, reports = self._http_json("/api/reports")
+        self.assertGreaterEqual(len(reports["reports"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

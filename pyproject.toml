@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polymarket-trader-agent"
+version = "0.1.0"
+description = "V0 Polymarket copy-trading trader research assistant powered by Python and DeepSeek"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+pm-agent = "polymarket_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

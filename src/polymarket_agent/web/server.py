@@ -1,0 +1,379 @@
+"""基于 Python 标准库 `ThreadingHTTPServer` 的 V1 REST + SSE 本地研究台服务。"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from polymarket_agent.config import AppConfig
+from polymarket_agent.copy_trading.engine import CopyTradingEngine
+from polymarket_agent.copy_trading.scheduler import CopyReviewScheduler
+from polymarket_agent.demo_data import get_demo_cases
+from polymarket_agent.storage.sqlite_store import SQLiteStore
+from polymarket_agent.tasks.manager import TaskManager
+from polymarket_agent.workflows.batch_workflow import BATCH_WORKFLOW_NODES
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class AgentHTTPServer(ThreadingHTTPServer):
+    """持有应用配置、SQLite 仓库与异步任务管理器的多线程 HTTP 服务实例。"""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        config: AppConfig,
+        store: SQLiteStore,
+        task_manager: TaskManager,
+        copy_engine: CopyTradingEngine,
+        copy_scheduler: CopyReviewScheduler,
+    ) -> None:
+        """初始化多线程 HTTP 服务并绑定核心依赖与 4 小时模拟跟单复盘调度器。
+
+        Args:
+            server_address: `(host, port)` 监听地址二元组。
+            config: 全局应用配置。
+            store: SQLite 持久化仓库。
+            task_manager: 异步长任务管理器。
+            copy_engine: 智能模拟跟单引擎。
+            copy_scheduler: 每 4 小时自动复盘后台调度器。
+        """
+        self.config = config
+        self.store = store
+        self.task_manager = task_manager
+        self.copy_engine = copy_engine
+        self.copy_scheduler = copy_scheduler
+        super().__init__(server_address, AgentRequestHandler)
+
+
+class AgentRequestHandler(BaseHTTPRequestHandler):
+    """处理前端静态页面、REST API 以及 SSE 实时事件流的 HTTP 请求处理器。"""
+
+    server: AgentHTTPServer
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """覆写默认访问日志格式，保持终端输出简洁可读。"""
+        return
+
+    def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+        """发送 UTF-8 编码的 JSON 响应并附带标准头部。
+
+        Args:
+            data: 可序列化为 JSON 的响应体对象。
+            status: HTTP 状态码，默认 `200`。
+        """
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, file_path: Path) -> None:
+        """读取并发送 `static/` 目录下的前端静态资源文件。
+
+        Args:
+            file_path: 目标静态文件的绝对路径。
+        """
+        if not file_path.is_file():
+            self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+            return
+        content = file_path.read_bytes()
+        mime, _ = mimetypes.guess_type(str(file_path))
+        content_type = mime or "application/octet-stream"
+        if content_type.startswith("text/") or content_type in ("application/javascript", "application/json"):
+            content_type += "; charset=utf-8"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        """解析 POST 请求体中的 JSON 字典；空请求体返回空字典。
+
+        Returns:
+            解析后的请求参数字典。
+
+        Raises:
+            ValueError: 请求体不是合法 JSON 对象时抛出。
+        """
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    def _stream_sse(self, task_id: str, after_id: int = 0) -> None:
+        """建立 `text/event-stream` 长连接，将指定任务的后台进度事件实时推给浏览器。
+
+        Args:
+            task_id: 订阅的异步任务 ID。
+            after_id: 断线重连起始事件 ID。
+        """
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        try:
+            for event_name, payload in self.server.task_manager.stream_task_events(
+                task_id, after_id=after_id
+            ):
+                data_str = json.dumps(payload, ensure_ascii=False)
+                chunk = f"event: {event_name}\ndata: {data_str}\n\n".encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def do_GET(self) -> None:
+        """路由分发所有 GET 请求：静态页面、健康检查、任务/报告/日志查询与 SSE 流。"""
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/" or path == "/index.html":
+            self._send_file(STATIC_DIR / "index.html")
+            return
+
+        if path.startswith("/static/"):
+            rel = path.removeprefix("/static/")
+            target = (STATIC_DIR / rel).resolve()
+            if not str(target).startswith(str(STATIC_DIR.resolve())):
+                self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return
+            self._send_file(target)
+            return
+
+        if path == "/api/health":
+            cfg = self.server.config
+            deepseek_ok = bool(cfg.deepseek_api_key and not cfg.deepseek_api_key.startswith("sk-your-"))
+            cases = get_demo_cases()
+            self._send_json(
+                {
+                    "status": "ok",
+                    "version": "v2-copy",
+                    "deepseek_configured": deepseek_ok,
+                    "deepseek_model": cfg.deepseek_model,
+                    "workflow_nodes": BATCH_WORKFLOW_NODES,
+                    "demo_cases": [
+                        {"key": c.key, "label": c.label, "address": c.address} for c in cases.values()
+                    ],
+                    "copy_scheduler": self.server.copy_scheduler.get_status(),
+                    "stats": {
+                        "tasks_count": len(self.server.store.list_tasks(limit=200)),
+                        "reports_count": len(self.server.store.list_recent_reports(limit=200)),
+                        "llm_traces_count": self.server.store.count_llm_traces(),
+                        "copy_active_count": len(self.server.store.list_copy_subscriptions(status="active")),
+                    },
+                }
+            )
+            return
+
+        if path == "/api/tasks":
+            limit = int((qs.get("limit") or ["30"])[0])
+            self._send_json({"tasks": self.server.store.list_tasks(limit=limit)})
+            return
+
+        if path.startswith("/api/tasks/"):
+            rest = path.removeprefix("/api/tasks/").strip("/")
+            parts = rest.split("/")
+            task_id = parts[0]
+            if len(parts) == 2 and parts[1] == "stream":
+                after_id = int((qs.get("after_id") or ["0"])[0])
+                self._stream_sse(task_id, after_id=after_id)
+                return
+            if len(parts) == 1:
+                task = self.server.store.get_task(task_id)
+                if not task:
+                    self._send_json({"error": "Task not found"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                task["events"] = self.server.store.list_task_events(task_id)
+                self._send_json(task)
+                return
+
+        if path == "/api/reports":
+            limit = int((qs.get("limit") or ["30"])[0])
+            self._send_json({"reports": self.server.store.list_recent_reports(limit=limit)})
+            return
+
+        if path.startswith("/api/reports/"):
+            raw_id = path.removeprefix("/api/reports/").strip("/")
+            try:
+                rep_id = int(raw_id)
+            except ValueError:
+                self._send_json({"error": "Invalid report id"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            rec = self.server.store.get_report_by_id(rep_id)
+            if not rec:
+                self._send_json({"error": "Report not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(rec)
+            return
+
+        if path == "/api/traces":
+            limit = int((qs.get("limit") or ["30"])[0])
+            self._send_json({"traces": self.server.store.list_llm_traces(limit=limit)})
+            return
+
+        if path == "/api/copy/overview":
+            overview = self.server.copy_engine.get_portfolio_overview()
+            overview["scheduler"] = self.server.copy_scheduler.get_status()
+            self._send_json(overview)
+            return
+
+        if path.startswith("/api/copy/subscriptions/"):
+            sub_id = path.removeprefix("/api/copy/subscriptions/").strip("/")
+            detail = self.server.copy_engine.get_subscription_detail(sub_id)
+            if not detail:
+                self._send_json({"error": "Copy subscription not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(detail)
+            return
+
+        self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        """路由分发所有 POST 请求：提交批量海选、单地址体检、人工复核恢复与任务取消。"""
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            body = self._read_json_body()
+        except (ValueError, json.JSONDecodeError) as exc:
+            self._send_json({"error": f"Invalid JSON body: {exc}"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/tasks/batch-scan":
+            task = self.server.task_manager.submit_batch_scan(body)
+            self._send_json(task, status=HTTPStatus.ACCEPTED)
+            return
+
+        if path == "/api/tasks/single-inspect":
+            task = self.server.task_manager.submit_single_inspect(body)
+            self._send_json(task, status=HTTPStatus.ACCEPTED)
+            return
+
+        if path.startswith("/api/tasks/"):
+            rest = path.removeprefix("/api/tasks/").strip("/")
+            parts = rest.split("/")
+            if len(parts) == 2:
+                task_id, action = parts[0], parts[1]
+                try:
+                    if action == "review":
+                        selected = body.get("selected_addresses")
+                        if not isinstance(selected, list) or not selected:
+                            self._send_json(
+                                {"error": "selected_addresses 必须为非空钱包地址数组"},
+                                status=HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        task = self.server.task_manager.resume_batch_review(task_id, selected)
+                        self._send_json(task, status=HTTPStatus.ACCEPTED)
+                        return
+                    if action == "cancel":
+                        task = self.server.task_manager.cancel_task(task_id)
+                        self._send_json(task, status=HTTPStatus.OK)
+                        return
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                    return
+
+        if path == "/api/copy/subscriptions":
+            try:
+                created = self.server.copy_engine.enroll_trader(body)
+                self._send_json(created, status=HTTPStatus.CREATED)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path.startswith("/api/copy/subscriptions/"):
+            rest = path.removeprefix("/api/copy/subscriptions/").strip("/")
+            parts = rest.split("/")
+            try:
+                if len(parts) == 2:
+                    sub_id, action = parts[0], parts[1]
+                    if action == "sync":
+                        res = self.server.copy_engine.sync_subscription(
+                            sub_id, scenario=str(body.get("scenario") or "normal")
+                        )
+                        self._send_json(res, status=HTTPStatus.OK)
+                        return
+                    if action == "review":
+                        res = self.server.copy_engine.run_ai_review(
+                            sub_id,
+                            trigger_type="manual",
+                            use_deepseek=bool(body.get("use_deepseek", True)),
+                            sync_before_review=bool(body.get("sync_before_review", False)),
+                            demo_scenario=str(body.get("demo_scenario") or "normal"),
+                        )
+                        self._send_json(res, status=HTTPStatus.OK)
+                        return
+                    if action == "params":
+                        updated = self.server.copy_engine.update_params(sub_id, body)
+                        self._send_json(updated, status=HTTPStatus.OK)
+                        return
+                if len(parts) == 4 and parts[1] == "reviews" and parts[3] == "apply":
+                    sub_id = parts[0]
+                    review_id = int(parts[2])
+                    updated = self.server.copy_engine.apply_review_decision(sub_id, review_id)
+                    self._send_json(updated, status=HTTPStatus.OK)
+                    return
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+        self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
+
+
+def create_web_server(
+    *,
+    config: AppConfig,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    store: SQLiteStore | None = None,
+    start_scheduler: bool = True,
+) -> AgentHTTPServer:
+    """创建并装配完整的 Web 研究台服务器（含 SQLite、后台 TaskManager 与 4h 模拟跟单复盘调度器）。
+
+    Args:
+        config: 全局应用配置。
+        host: 绑定主机地址，默认 `127.0.0.1`。
+        port: 监听端口，默认 `8765`。
+        store: 可选传入已初始化的 `SQLiteStore`（便于测试复用）。
+        start_scheduler: 是否在创建服务器时自动启动每 4 小时 AI 复盘守护线程。
+
+    Returns:
+        就绪状态的 `AgentHTTPServer` 实例。
+    """
+    db = store or SQLiteStore(config.db_path)
+    manager = TaskManager(config=config, store=db)
+    copy_engine = CopyTradingEngine(config=config, store=db)
+    copy_scheduler = CopyReviewScheduler(engine=copy_engine, poll_interval_seconds=30.0, use_deepseek=True)
+    if start_scheduler:
+        copy_scheduler.start()
+    return AgentHTTPServer(
+        (host, port),
+        config=config,
+        store=db,
+        task_manager=manager,
+        copy_engine=copy_engine,
+        copy_scheduler=copy_scheduler,
+    )
