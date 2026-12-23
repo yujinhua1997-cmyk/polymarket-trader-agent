@@ -177,6 +177,121 @@ class DeepSeekClient:
             )
         raise DeepSeekAPIError(f"DeepSeek API 调用失败: {last_error}")
 
+    def chat_with_tools(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        trace_type: str = "chat_react",
+        prompt_version: str = "v1",
+        temperature: float = 0.2,
+    ) -> tuple[dict[str, Any], dict[str, int]]:
+        """调用 DeepSeek 原生 Function Calling 对话接口（支持多轮 `tool_calls` 与自然语言回复）。
+
+        Args:
+            messages: 完整多轮消息列表（含 `system`/`user`/`assistant`/`tool` 角色）。
+            tools: OpenAI 兼容格式的工具声明列表；为空时不传递工具。
+            trace_type: 写入 `llm_traces` 的调用类型标签。
+            prompt_version: 模板版本号。
+            temperature: 采样温度。
+
+        Returns:
+            `(assistant_message_dict, usage_dict)` 二元组；其中 `assistant_message_dict` 包含
+            `content` 以及可选的 `tool_calls` 数组。
+
+        Raises:
+            DeepSeekAPIError: API Key 无效或重试后仍调用失败时抛出。
+        """
+        if not self.api_key or self.api_key.startswith("sk-your-"):
+            raise DeepSeekAPIError("未配置有效的 DEEPSEEK_API_KEY。")
+
+        url = f"{self.base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        start = time.monotonic()
+        last_error: str | None = None
+
+        for attempt in range(self.max_retries + 1):
+            req = urllib.request.Request(
+                url,
+                data=body_bytes,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                    "User-Agent": "polymarket-trader-agent/0.2",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    msg = data["choices"][0]["message"]
+                    usage_raw = data.get("usage") or {}
+                    usage = {
+                        "prompt_tokens": int(usage_raw.get("prompt_tokens", 0)),
+                        "completion_tokens": int(usage_raw.get("completion_tokens", 0)),
+                        "total_tokens": int(usage_raw.get("total_tokens", 0)),
+                    }
+                    latency_ms = int((time.monotonic() - start) * 1000)
+                    if self.store:
+                        self.store.log_llm_trace(
+                            trace_type=trace_type,
+                            prompt_version=prompt_version,
+                            model=self.model,
+                            messages=messages,
+                            response_text=json.dumps(msg, ensure_ascii=False),
+                            prompt_tokens=usage["prompt_tokens"],
+                            completion_tokens=usage["completion_tokens"],
+                            total_tokens=usage["total_tokens"],
+                            latency_ms=latency_ms,
+                        )
+                    return msg, usage
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:500]
+                except Exception:
+                    pass
+                last_error = f"HTTP {exc.code}: {err_body or exc.reason}"
+                if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    time.sleep(1.0 * (2**attempt))
+                    continue
+                break
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                OSError,
+                TimeoutError,
+                KeyError,
+                json.JSONDecodeError,
+            ) as exc:
+                last_error = str(exc)
+                if attempt < self.max_retries:
+                    time.sleep(1.0 * (2**attempt))
+                    continue
+                break
+
+        latency_ms = int((time.monotonic() - start) * 1000)
+        if self.store:
+            self.store.log_llm_trace(
+                trace_type=trace_type,
+                prompt_version=prompt_version,
+                model=self.model,
+                messages=messages,
+                response_text=None,
+                latency_ms=latency_ms,
+                error=last_error,
+            )
+        raise DeepSeekAPIError(f"DeepSeek Tool Calling 调用失败: {last_error}")
+
 
 class MockDeepSeekClient:
     """离线确定性 Mock 客户端，用于无 API Key 时的本地演示与自动化回归测试。"""

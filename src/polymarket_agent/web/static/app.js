@@ -11,6 +11,8 @@ const state = {
   copySubscriptions: [],
   selectedCopySubId: null,
   enrollBaselineMetrics: {},
+  chatSessions: [],
+  activeSessionId: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -92,7 +94,7 @@ async function loadHealth() {
     }
 
     const s = info.stats || {};
-    $("stats-pill").textContent = `任务 ${s.tasks_count || 0} · 模拟跟单 ${s.copy_active_count || 0} · 研报 ${s.reports_count || 0} · Traces ${s.llm_traces_count || 0}`;
+    $("stats-pill").textContent = `任务 ${s.tasks_count || 0} · 模拟跟单 ${s.copy_active_count || 0} · 会话 ${s.sessions_count || 0} · 记忆 ${s.memories_count || 0} · Traces ${s.llm_traces_count || 0}`;
 
     const sched = info.copy_scheduler || {};
     const schedPill = $("scheduler-pill");
@@ -138,6 +140,9 @@ function switchTab(tabName) {
   }
   if (tabName === "copy") {
     loadCopyPortfolio();
+  }
+  if (tabName === "chat") {
+    loadChatWorkspace();
   }
 }
 
@@ -866,6 +871,180 @@ async function triggerAiReview(subId, btnEl = null) {
   }
 }
 
+/* ---------- V2 多轮会话与长期记忆面板 ---------- */
+async function loadChatWorkspace() {
+  await Promise.all([loadChatSessions(), loadMemories()]);
+}
+
+async function loadChatSessions() {
+  try {
+    const res = await apiFetch("/api/chat/sessions");
+    state.chatSessions = res.sessions || [];
+    const wrap = $("chat-sessions-list");
+    if (state.chatSessions.length === 0) {
+      const created = await apiFetch("/api/chat/sessions", {
+        method: "POST",
+        body: JSON.stringify({ title: "新调研对话" }),
+      });
+      state.chatSessions = [created];
+      state.activeSessionId = created.session_id;
+    } else if (!state.activeSessionId || !state.chatSessions.some((s) => s.session_id === state.activeSessionId)) {
+      state.activeSessionId = state.chatSessions[0].session_id;
+    }
+
+    wrap.innerHTML = state.chatSessions
+      .map(
+        (s) => `
+        <div class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${escapeHtml(s.session_id)}">
+          <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+            <strong>${escapeHtml(s.title)}</strong>
+            <div class="mono">${s.message_count || 0} 条消息</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-del-sess" data-sid="${escapeHtml(s.session_id)}" title="删除会话">✕</button>
+        </div>`
+      )
+      .join("");
+
+    wrap.querySelectorAll(".session-item").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if (e.target.classList.contains("btn-del-sess")) return;
+        loadSessionMessages(el.dataset.sid);
+      });
+    });
+    wrap.querySelectorAll(".btn-del-sess").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        await apiFetch(`/api/chat/sessions/${encodeURIComponent(btn.dataset.sid)}/delete`, { method: "POST" });
+        if (state.activeSessionId === btn.dataset.sid) state.activeSessionId = null;
+        await loadChatSessions();
+        loadHealth();
+      });
+    });
+
+    if (state.activeSessionId) {
+      await loadSessionMessages(state.activeSessionId);
+    }
+  } catch (err) {
+    console.error("Failed loading chat sessions:", err);
+  }
+}
+
+async function loadSessionMessages(sessionId) {
+  state.activeSessionId = sessionId;
+  document.querySelectorAll(".session-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.sid === sessionId);
+  });
+  const data = await apiFetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`);
+  const sess = data.session || {};
+  $("chat-session-title").textContent = sess.title || "AI 调研追问助手";
+  $("chat-summary-banner").textContent = sess.summary
+    ? `【已触发上下文滚动压缩摘要】${sess.summary}`
+    : "可直接对已体检交易员、历史成交、模拟跟单现状与 4h 复盘记录任意多轮追问，或让 AI 记住你的长期偏好";
+
+  const box = $("chat-messages");
+  const msgs = data.messages || [];
+  if (msgs.length === 0) {
+    box.innerHTML = `<div class="hint" style="margin:auto;text-align:center;">开始提问吧！例如点击上方快捷问题，AI 将自动调用本地 SQLite 工具精准查询并回答。</div>`;
+    return;
+  }
+
+  box.innerHTML = msgs
+    .map((m) => {
+      const meta = m.meta || {};
+      const traces = meta.tool_traces || [];
+      const traceHtml =
+        traces.length > 0
+          ? `<details class="tool-trace-box">
+              <summary>🔧 本轮调用了 ${traces.length} 次本地工具 ${meta.token_usage?.total_tokens ? `· Tokens: ${meta.token_usage.total_tokens}` : ""} ${meta.compacted ? "· 已压缩早期上下文" : ""}</summary>
+              ${traces
+                .map(
+                  (t) =>
+                    `<div class="tool-trace-item">• <strong>${escapeHtml(t.tool)}</strong>(${escapeHtml(JSON.stringify(t.arguments || {}))}) ${t.latency_ms !== undefined ? `[${t.latency_ms}ms]` : ""}</div>`
+                )
+                .join("")}
+            </details>`
+          : "";
+      const footerHtml =
+        m.role === "assistant" && meta.model
+          ? `<div class="mono" style="margin-top:6px;font-size:11px;">${escapeHtml(meta.model)} · ${fmtTime(m.created_at)}</div>`
+          : "";
+      return `<div class="chat-bubble ${escapeHtml(m.role)}">${traceHtml}<div>${escapeHtml(m.content)}</div>${footerHtml}</div>`;
+    })
+    .join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadMemories() {
+  try {
+    const res = await apiFetch("/api/memories");
+    const items = res.memories || [];
+    const wrap = $("memories-list");
+    if (items.length === 0) {
+      wrap.innerHTML = `<div class="hint">暂无长期记忆。可在上方添加，或在对话中直接说“记住我偏好...”。</div>`;
+      return;
+    }
+    wrap.innerHTML = items
+      .map(
+        (m) => `
+        <div class="memory-item">
+          <div>
+            <span class="badge">${escapeHtml(m.category)}</span> <strong>${escapeHtml(m.mem_key)}</strong>
+            <div style="margin-top:3px;color:#cbd5e1;">${escapeHtml(m.mem_value)}</div>
+            <div class="mono" style="font-size:10px;">来源: ${escapeHtml(m.source)}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-del-mem" data-mid="${m.id}">✕</button>
+        </div>`
+      )
+      .join("");
+    wrap.querySelectorAll(".btn-del-mem").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiFetch(`/api/memories/${btn.dataset.mid}/delete`, { method: "POST" });
+        await loadMemories();
+        loadHealth();
+      });
+    });
+  } catch (err) {
+    console.error("Failed loading memories:", err);
+  }
+}
+
+async function sendChatPrompt(text) {
+  if (!text.trim()) return;
+  if (!state.activeSessionId) {
+    await loadChatSessions();
+  }
+  const sid = state.activeSessionId;
+  const box = $("chat-messages");
+  const pending = document.createElement("div");
+  pending.className = "chat-bubble user";
+  pending.textContent = text;
+  box.appendChild(pending);
+
+  const thinking = document.createElement("div");
+  thinking.className = "chat-bubble assistant";
+  thinking.textContent = "思考并调用查库工具中...";
+  box.appendChild(thinking);
+  box.scrollTop = box.scrollHeight;
+
+  $("btn-send-chat").disabled = true;
+  try {
+    await apiFetch(`/api/chat/sessions/${encodeURIComponent(sid)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        message: text,
+        use_deepseek: $("chat-use-deepseek").checked,
+      }),
+    });
+    await loadChatSessions();
+    await loadMemories();
+    loadHealth();
+  } catch (err) {
+    thinking.textContent = `发送失败：${err.message}`;
+  } finally {
+    $("btn-send-chat").disabled = false;
+  }
+}
+
 /* ---------- 历史与观测日志 Tab ---------- */
 async function loadHistoryPanel() {
   try {
@@ -1183,5 +1362,57 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   $("btn-detail-stop").addEventListener("click", () => {
     if (state.selectedCopySubId) setCopyStatus(state.selectedCopySubId, "stopped");
+  });
+
+  /* --- V2 AI 对话与长期记忆事件 --- */
+  $("btn-new-session").addEventListener("click", async () => {
+    const created = await apiFetch("/api/chat/sessions", {
+      method: "POST",
+      body: JSON.stringify({ title: "新调研对话" }),
+    });
+    state.activeSessionId = created.session_id;
+    await loadChatSessions();
+    loadHealth();
+  });
+
+  $("memory-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await apiFetch("/api/memories", {
+        method: "POST",
+        body: JSON.stringify({
+          category: $("mem-category").value,
+          key: $("mem-key").value.trim(),
+          value: $("mem-value").value.trim(),
+        }),
+      });
+      $("mem-key").value = "";
+      $("mem-value").value = "";
+      await loadMemories();
+      loadHealth();
+    } catch (err) {
+      alert(`写入记忆失败：${err.message}`);
+    }
+  });
+
+  $("chat-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = $("chat-input").value.trim();
+    if (!text) return;
+    $("chat-input").value = "";
+    await sendChatPrompt(text);
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    }
+  });
+
+  document.querySelectorAll(".chat-prompt-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      sendChatPrompt(chip.textContent.trim());
+    });
   });
 });

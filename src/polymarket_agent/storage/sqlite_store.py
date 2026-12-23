@@ -183,6 +183,45 @@ CREATE TABLE IF NOT EXISTS copy_reviews (
 
 CREATE INDEX IF NOT EXISTS idx_copy_reviews_sub_created
     ON copy_reviews (sub_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    session_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    compacted_before_id INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated
+    ON chat_sessions (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    tool_call_id TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL DEFAULT '',
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session
+    ON chat_messages (session_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS user_memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    mem_key TEXT NOT NULL UNIQUE,
+    mem_value TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'user',
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_memories_cat
+    ON user_memories (category, updated_at DESC);
 """
 
 
@@ -1111,3 +1150,276 @@ class SQLiteStore:
         sql = "UPDATE copy_reviews SET applied = 1, after_params_json = ? WHERE id = ?"
         with self._connect() as conn:
             conn.execute(sql, (json.dumps(after_params, ensure_ascii=False), review_id))
+
+    # ---------- V2 会话管理与长期记忆持久化 ----------
+
+    def create_chat_session(self, session_id: str, title: str = "新调研对话") -> dict[str, Any]:
+        """创建一个新的多轮调研对话会话记录。
+
+        Args:
+            session_id: 全局唯一会话 ID。
+            title: 会话标题。
+
+        Returns:
+            创建后的会话字典。
+        """
+        now = int(time.time())
+        sql = """
+        INSERT INTO chat_sessions (session_id, title, summary, compacted_before_id, created_at, updated_at)
+        VALUES (?, ?, '', 0, ?, ?)
+        """
+        with self._connect() as conn:
+            conn.execute(sql, (session_id, title, now, now))
+        return self.get_chat_session(session_id) or {"session_id": session_id, "title": title}
+
+    def get_chat_session(self, session_id: str) -> dict[str, Any] | None:
+        """按 `session_id` 查询单个对话会话的元信息与滚动摘要。"""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM chat_sessions WHERE session_id = ?", (session_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_chat_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
+        """按最近更新时间倒序列出历史对话会话及其消息总数。
+
+        Args:
+            limit: 返回会话数量上限。
+
+        Returns:
+            含 `message_count` 字段的会话字典列表。
+        """
+        sql = """
+        SELECT s.*,
+               (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.session_id AND m.role IN ('user', 'assistant')) AS message_count
+        FROM chat_sessions s
+        ORDER BY s.updated_at DESC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_chat_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        summary: str | None = None,
+        compacted_before_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """更新会话标题、滚动摘要或上下文压缩水位线 `compacted_before_id`。
+
+        Args:
+            session_id: 目标会话 ID。
+            title: 新标题（可选）。
+            summary: 压缩后的早期对话滚动摘要（可选）。
+            compacted_before_id: 已压缩消息的最大 ID 水位线（可选）。
+
+        Returns:
+            更新后的会话字典；不存在时返回 `None`。
+        """
+        updates: list[str] = ["updated_at = ?"]
+        values: list[Any] = [int(time.time())]
+        if title is not None:
+            updates.append("title = ?")
+            values.append(title)
+        if summary is not None:
+            updates.append("summary = ?")
+            values.append(summary)
+        if compacted_before_id is not None:
+            updates.append("compacted_before_id = ?")
+            values.append(int(compacted_before_id))
+        values.append(session_id)
+        sql = f"UPDATE chat_sessions SET {', '.join(updates)} WHERE session_id = ?"
+        with self._connect() as conn:
+            conn.execute(sql, values)
+        return self.get_chat_session(session_id)
+
+    def delete_chat_session(self, session_id: str) -> None:
+        """删除指定会话及其全部历史消息记录。"""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM chat_sessions WHERE session_id = ?", (session_id,))
+
+    def append_chat_message(
+        self,
+        *,
+        session_id: str,
+        role: str,
+        content: str = "",
+        tool_calls: list[dict[str, Any]] | None = None,
+        tool_call_id: str = "",
+        tool_name: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """向指定会话追加一条消息（支持 `user`、`assistant`、`tool` 角色及工具调用轨迹）。
+
+        Args:
+            session_id: 会话 ID。
+            role: 消息角色（`user` / `assistant` / `tool`）。
+            content: 文本内容。
+            tool_calls: 助手发起的工具调用数组（OpenAI 格式）。
+            tool_call_id: `tool` 角色消息对应的调用 ID。
+            tool_name: 工具名称。
+            meta: 扩展元数据（如本次耗时、Token 用量、调用轨迹摘要）。
+
+        Returns:
+            包含自增 `id` 的消息字典。
+        """
+        now = int(time.time())
+        sql = """
+        INSERT INTO chat_messages (
+            session_id, role, content, tool_calls_json,
+            tool_call_id, tool_name, meta_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    session_id,
+                    role,
+                    content,
+                    json.dumps(tool_calls or [], ensure_ascii=False),
+                    tool_call_id,
+                    tool_name,
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            msg_id = int(cur.lastrowid)
+            conn.execute("UPDATE chat_sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
+        return {
+            "id": msg_id,
+            "session_id": session_id,
+            "role": role,
+            "content": content,
+            "tool_calls": tool_calls or [],
+            "tool_call_id": tool_call_id,
+            "tool_name": tool_name,
+            "meta": meta or {},
+            "created_at": now,
+        }
+
+    def list_chat_messages(self, session_id: str, *, after_id: int = 0, limit: int = 200) -> list[dict[str, Any]]:
+        """按消息 ID 升序读取会话历史消息，支持通过 `after_id` 只读取未压缩窗口。
+
+        Args:
+            session_id: 会话 ID。
+            after_id: 仅返回 `id > after_id` 的消息。
+            limit: 返回条数上限。
+
+        Returns:
+            反序列化 JSON 后的消息字典列表。
+        """
+        sql = """
+        SELECT * FROM chat_messages
+        WHERE session_id = ? AND id > ?
+        ORDER BY id ASC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (session_id, after_id, limit)).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "session_id": r["session_id"],
+                "role": r["role"],
+                "content": r["content"],
+                "tool_calls": json.loads(r["tool_calls_json"] or "[]"),
+                "tool_call_id": r["tool_call_id"],
+                "tool_name": r["tool_name"],
+                "meta": json.loads(r["meta_json"] or "{}"),
+                "created_at": int(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def upsert_user_memory(
+        self, *, category: str, mem_key: str, mem_value: str, source: str = "agent"
+    ) -> dict[str, Any]:
+        """写入或更新一条跨会话持久化的长期记忆（如跟单本金、赛道偏好、钱包黑白名单）。
+
+        Args:
+            category: 记忆分类（如 `preference`、`risk_rule`、`watchlist_note`、`blacklist`）。
+            mem_key: 唯一记忆键名（用于去重覆写）。
+            mem_value: 记忆内容文本。
+            source: 写入来源（`user` 手动 或 `agent` 自动提取）。
+
+        Returns:
+            最新落库的记忆记录字典。
+        """
+        now = int(time.time())
+        sql = """
+        INSERT INTO user_memories (category, mem_key, mem_value, source, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(mem_key) DO UPDATE SET
+            category = excluded.category,
+            mem_value = excluded.mem_value,
+            source = excluded.source,
+            updated_at = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.execute(sql, (category.strip(), mem_key.strip(), mem_value.strip(), source, now))
+            row = conn.execute("SELECT * FROM user_memories WHERE mem_key = ?", (mem_key.strip(),)).fetchone()
+        return dict(row) if row else {"category": category, "mem_key": mem_key, "mem_value": mem_value}
+
+    def list_user_memories(self, category: str | None = None) -> list[dict[str, Any]]:
+        """读取所有或指定分类的跨会话长期记忆，用于注入对话 System Prompt。
+
+        Args:
+            category: 可选记忆分类过滤；为 `None` 时返回全部记忆。
+
+        Returns:
+            按更新时间倒序排列的记忆字典列表。
+        """
+        if category:
+            sql = "SELECT * FROM user_memories WHERE category = ? ORDER BY updated_at DESC"
+            params: tuple[Any, ...] = (category,)
+        else:
+            sql = "SELECT * FROM user_memories ORDER BY category ASC, updated_at DESC"
+            params = ()
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_user_memory(self, mem_id: int) -> None:
+        """按主键 ID 删除单条用户长期记忆。"""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM user_memories WHERE id = ?", (mem_id,))
+
+    def list_latest_reports_per_trader(self, limit: int = 100) -> list[dict[str, Any]]:
+        """按地址去重返回每位已分析交易员的最新一份完整体检报告，供对话查库工具高速检索。
+
+        Args:
+            limit: 返回交易员数量上限。
+
+        Returns:
+            包含 `id`、`address`、`tag`、`copyability_score`、`llm_verdict` 与反序列化 `report` 的列表。
+        """
+        sql = """
+        SELECT r.*
+        FROM trader_reports r
+        INNER JOIN (
+            SELECT address, MAX(id) AS max_id
+            FROM trader_reports
+            GROUP BY address
+        ) latest ON r.id = latest.max_id
+        ORDER BY r.copyability_score DESC, r.id DESC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "address": r["address"],
+                    "tag": r["tag"],
+                    "copyability_score": float(r["copyability_score"]),
+                    "llm_verdict": r["llm_verdict"],
+                    "created_at": int(r["created_at"]),
+                    "report": json.loads(r["report_json"]),
+                }
+            )
+        return out

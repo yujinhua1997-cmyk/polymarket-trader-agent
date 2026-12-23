@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from polymarket_agent.chat.agent import ResearchChatAgent
 from polymarket_agent.config import AppConfig
 from polymarket_agent.copy_trading.engine import CopyTradingEngine
 from polymarket_agent.copy_trading.scheduler import CopyReviewScheduler
@@ -35,8 +36,9 @@ class AgentHTTPServer(ThreadingHTTPServer):
         task_manager: TaskManager,
         copy_engine: CopyTradingEngine,
         copy_scheduler: CopyReviewScheduler,
+        chat_agent: ResearchChatAgent,
     ) -> None:
-        """初始化多线程 HTTP 服务并绑定核心依赖与 4 小时模拟跟单复盘调度器。
+        """初始化多线程 HTTP 服务并绑定全部 V2 核心引擎与后台调度器。
 
         Args:
             server_address: `(host, port)` 监听地址二元组。
@@ -45,12 +47,14 @@ class AgentHTTPServer(ThreadingHTTPServer):
             task_manager: 异步长任务管理器。
             copy_engine: 智能模拟跟单引擎。
             copy_scheduler: 每 4 小时自动复盘后台调度器。
+            chat_agent: V2 多轮 ReAct 查库问答与长期记忆 Agent。
         """
         self.config = config
         self.store = store
         self.task_manager = task_manager
         self.copy_engine = copy_engine
         self.copy_scheduler = copy_scheduler
+        self.chat_agent = chat_agent
         super().__init__(server_address, AgentRequestHandler)
 
 
@@ -169,7 +173,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "status": "ok",
-                    "version": "v2-copy",
+                    "version": "v2",
                     "deepseek_configured": deepseek_ok,
                     "deepseek_model": cfg.deepseek_model,
                     "workflow_nodes": BATCH_WORKFLOW_NODES,
@@ -182,6 +186,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         "reports_count": len(self.server.store.list_recent_reports(limit=200)),
                         "llm_traces_count": self.server.store.count_llm_traces(),
                         "copy_active_count": len(self.server.store.list_copy_subscriptions(status="active")),
+                        "sessions_count": len(self.server.store.list_chat_sessions(limit=200)),
+                        "memories_count": len(self.server.store.list_user_memories()),
                     },
                 }
             )
@@ -246,6 +252,30 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Copy subscription not found"}, status=HTTPStatus.NOT_FOUND)
                 return
             self._send_json(detail)
+            return
+
+        if path == "/api/chat/sessions":
+            self._send_json({"sessions": self.server.store.list_chat_sessions(limit=50)})
+            return
+
+        if path.startswith("/api/chat/sessions/"):
+            session_id = path.removeprefix("/api/chat/sessions/").strip("/")
+            session = self.server.store.get_chat_session(session_id)
+            if not session:
+                self._send_json({"error": "Session not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            all_msgs = self.server.store.list_chat_messages(session_id, limit=300)
+            # 面向前端只展示 user 消息以及最终 assistant 回复（过滤中间 tool 原始帧）
+            visible_msgs = [
+                m
+                for m in all_msgs
+                if m["role"] == "user" or (m["role"] == "assistant" and not m.get("tool_calls"))
+            ]
+            self._send_json({"session": session, "messages": visible_msgs})
+            return
+
+        if path == "/api/memories":
+            self._send_json({"memories": self.server.store.list_user_memories()})
             return
 
         self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
@@ -340,6 +370,59 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
 
+        if path == "/api/chat/sessions":
+            session = self.server.chat_agent.create_session(title=str(body.get("title") or "新调研对话"))
+            self._send_json(session, status=HTTPStatus.CREATED)
+            return
+
+        if path.startswith("/api/chat/sessions/"):
+            rest = path.removeprefix("/api/chat/sessions/").strip("/")
+            parts = rest.split("/")
+            try:
+                if len(parts) == 2:
+                    session_id, action = parts[0], parts[1]
+                    if action == "messages":
+                        res = self.server.chat_agent.send_message(
+                            session_id=session_id,
+                            user_message=str(body.get("message") or ""),
+                            use_deepseek=bool(body.get("use_deepseek", True)),
+                        )
+                        self._send_json(res, status=HTTPStatus.OK)
+                        return
+                    if action == "delete":
+                        self.server.store.delete_chat_session(session_id)
+                        self._send_json({"deleted": True, "session_id": session_id}, status=HTTPStatus.OK)
+                        return
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+        if path == "/api/memories":
+            key = str(body.get("key") or "").strip()
+            value = str(body.get("value") or "").strip()
+            category = str(body.get("category") or "preference").strip()
+            if not key or not value:
+                self._send_json({"error": "key 和 value 不能为空"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            saved = self.server.store.upsert_user_memory(
+                category=category, mem_key=key, mem_value=value, source="user"
+            )
+            self._send_json(saved, status=HTTPStatus.CREATED)
+            return
+
+        if path.startswith("/api/memories/"):
+            rest = path.removeprefix("/api/memories/").strip("/")
+            parts = rest.split("/")
+            if len(parts) == 2 and parts[1] == "delete":
+                try:
+                    mem_id = int(parts[0])
+                except ValueError:
+                    self._send_json({"error": "Invalid memory id"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                self.server.store.delete_user_memory(mem_id)
+                self._send_json({"deleted": True, "id": mem_id}, status=HTTPStatus.OK)
+                return
+
         self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
 
 
@@ -367,6 +450,7 @@ def create_web_server(
     manager = TaskManager(config=config, store=db)
     copy_engine = CopyTradingEngine(config=config, store=db)
     copy_scheduler = CopyReviewScheduler(engine=copy_engine, poll_interval_seconds=30.0, use_deepseek=True)
+    chat_agent = ResearchChatAgent(config=config, store=db, copy_engine=copy_engine)
     if start_scheduler:
         copy_scheduler.start()
     return AgentHTTPServer(
@@ -376,4 +460,5 @@ def create_web_server(
         task_manager=manager,
         copy_engine=copy_engine,
         copy_scheduler=copy_scheduler,
+        chat_agent=chat_agent,
     )

@@ -141,6 +141,50 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--p
 }
 .panel-flash { animation: panelGlow 0.9s ease-out; }
 
+/* V2 Chat & Long-term Memory Layout */
+.chat-layout { display: grid; grid-template-columns: 310px 1fr; gap: 18px; align-items: start; }
+.chat-sidebar { display: flex; flex-direction: column; }
+.session-list, .memory-list { display: flex; flex-direction: column; gap: 8px; max-height: 250px; overflow-y: auto; }
+.session-item {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: #0f172a; cursor: pointer; font-size: 13px;
+}
+.session-item.active { border-color: var(--primary); background: rgba(59,130,246,.16); }
+.memory-item {
+  padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+  background: #0f172a; font-size: 12px; display: flex; justify-content: space-between; gap: 8px; align-items: flex-start;
+}
+.chat-main { display: flex; flex-direction: column; min-height: 620px; }
+.chat-messages {
+  flex: 1; min-height: 380px; max-height: 520px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 14px; border-radius: 10px; background: #090e1a; border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.chat-bubble {
+  max-width: 88%; padding: 11px 14px; border-radius: 12px; font-size: 13.5px; line-height: 1.6;
+  white-space: pre-wrap; word-break: break-word;
+}
+.chat-bubble.user {
+  align-self: flex-end; background: #1d4ed8; color: #fff; border-bottom-right-radius: 3px;
+}
+.chat-bubble.assistant {
+  align-self: flex-start; background: #131f35; border: 1px solid var(--border); color: var(--text);
+  border-bottom-left-radius: 3px;
+}
+.tool-trace-box {
+  margin-bottom: 8px; padding: 7px 10px; border-radius: 8px;
+  background: #0b1120; border: 1px solid #1e293b; font-size: 11.5px; color: #93c5fd;
+}
+.tool-trace-box summary { cursor: pointer; font-weight: 600; }
+.tool-trace-item { margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #cbd5e1; }
+.chat-input-bar { display: flex; gap: 10px; align-items: flex-end; }
+.chat-input-bar textarea { flex: 1; resize: vertical; }
+@media (max-width: 960px) {
+  .chat-layout { grid-template-columns: 1fr; }
+}
+
 .meta-text { font-size: 13px; color: var(--muted); }
 .hidden { display: none !important; }
 
