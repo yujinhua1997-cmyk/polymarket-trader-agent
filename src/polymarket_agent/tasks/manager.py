@@ -363,6 +363,37 @@ class TaskManager:
             if not notified:
                 yield "heartbeat", {"task_id": task_id, "status": task["status"]}
 
+    def recover_interrupted_tasks(self) -> list[str]:
+        """Durable Execution 启动自愈：扫描上次进程意外退出遗留的未完成任务并安全恢复或断点续跑。
+
+        Returns:
+            本次自愈恢复的任务 ID 列表。
+        """
+        recovered: list[str] = []
+        for task in self.store.list_interrupted_tasks():
+            tid = task["task_id"]
+            if task["task_type"] == "batch_scan":
+                cp = task.get("checkpoint") or {}
+                if cp.get("candidate_cards") and task.get("current_node") == "analyze_batch":
+                    # 已有部分扫描结果：直接转入 waiting_review 保护已花费的 API/Token 成果
+                    self.store.update_task(tid, status="waiting_review", current_node="human_review")
+                    self._emit_event(
+                        tid,
+                        "waiting_review",
+                        "human_review",
+                        f"服务重启自愈：已从 SQLite Checkpoint 恢复 {len(cp['candidate_cards'])} 位已体检候选人，请人工复核继续。",
+                    )
+                    recovered.append(tid)
+                else:
+                    cancel_ev = self._get_cancel_event(tid)
+                    self._emit_event(tid, "recovered", "init", "服务重启自愈：正在重新调度上次中断的批量海选任务...")
+                    self._executor.submit(self._run_batch_worker, tid, task.get("params") or {}, cancel_ev)
+                    recovered.append(tid)
+            else:
+                self.store.update_task(tid, status="failed", error="服务重启导致单次任务中断，请重新发起")
+                self._emit_event(tid, "failed", "failed", "服务重启导致任务中断。")
+        return recovered
+
     def shutdown(self) -> None:
         """优雅关闭后台任务线程池。"""
         self._executor.shutdown(wait=False)

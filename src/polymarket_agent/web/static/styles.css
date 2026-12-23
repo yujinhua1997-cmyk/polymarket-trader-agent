@@ -179,6 +179,28 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--p
 }
 .tool-trace-box summary { cursor: pointer; font-weight: 600; }
 .tool-trace-item { margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #cbd5e1; }
+.reasoning-box {
+  margin-bottom: 8px; padding: 7px 10px; border-radius: 8px;
+  background: rgba(139, 92, 246, 0.1); border: 1px solid rgba(139, 92, 246, 0.35);
+  font-size: 12px; color: #ddd6fe;
+}
+.reasoning-box summary { cursor: pointer; font-weight: 600; color: #c4b5fd; }
+.reasoning-body { margin-top: 6px; white-space: pre-wrap; max-height: 180px; overflow-y: auto; font-size: 11.5px; }
+
+.genui-widget {
+  margin: 10px 0; padding: 12px 14px; border-radius: 10px;
+  background: #0b1325; border: 1px solid #2c4166;
+}
+.genui-widget-title { font-size: 12px; font-weight: 700; color: #60a5fa; margin-bottom: 8px; }
+.genui-bar-row { margin-bottom: 7px; }
+.genui-bar-head { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 3px; }
+.genui-bar-track { height: 7px; border-radius: 999px; background: #1e293b; overflow: hidden; }
+.genui-bar-fill { height: 100%; background: linear-gradient(90deg, #3b82f6, #10b981); }
+.genui-confirm-card {
+  border-color: rgba(245, 158, 11, 0.6); background: rgba(245, 158, 11, 0.08);
+}
+.genui-confirm-card .genui-widget-title { color: #fbbf24; }
+.mem-section-label { font-size: 11px; font-weight: 700; color: #60a5fa; margin: 8px 0 4px; text-transform: uppercase; }
 .chat-input-bar { display: flex; gap: 10px; align-items: flex-end; }
 .chat-input-bar textarea { flex: 1; resize: vertical; }
 @media (max-width: 960px) {

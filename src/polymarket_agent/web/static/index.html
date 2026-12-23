@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Polymarket 跟单交易员调研助手 Agent · V1</title>
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <div class="brand-logo">PM</div>
       <div>
-        <h1>Polymarket 跟单交易员调研助手 <span class="badge badge-version">V2</span></h1>
-        <p class="subtitle">工作流状态机 · 异步 SSE · 人工复核 · 智能模拟跟单(4h AI) · 多轮 Tool Calling 对话与长期记忆</p>
+        <h1>Polymarket 跟单交易员调研助手 <span class="badge badge-version">V3</span></h1>
+        <p class="subtitle">MCP · Skills · Hooks · Prompt Caching · deepseek-reasoner 路由 · Subagent · 三层记忆 FTS5 · GenUI SSE</p>
       </div>
     </div>
     <div class="status-group">
@@ -311,19 +311,19 @@
 
           <div class="card">
             <div class="card-header" style="margin-bottom:10px;">
-              <h2>跨会话长期记忆</h2>
-              <span class="hint">自动注入对话</span>
+              <h2>三层认知记忆 & Skills</h2>
+              <span class="hint">FTS5 按需召回</span>
             </div>
             <form id="memory-form" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
               <select id="mem-category" style="font-size:12px;padding:6px 8px;">
-                <option value="preference">偏好 (preference)</option>
+                <option value="preference">语义偏好 (preference)</option>
                 <option value="risk_rule">风控红线 (risk_rule)</option>
                 <option value="watchlist_note">观察备注 (watchlist_note)</option>
                 <option value="blacklist">黑名单 (blacklist)</option>
               </select>
               <input id="mem-key" type="text" placeholder="键名，如 total_capital" style="font-size:12px;padding:6px 8px;" required />
               <input id="mem-value" type="text" placeholder="记忆内容，如 总本金 8000 美元" style="font-size:12px;padding:6px 8px;" required />
-              <button type="submit" class="btn btn-secondary">+ 写入长期记忆</button>
+              <button type="submit" class="btn btn-secondary">+ 写入语义记忆</button>
             </form>
             <div id="memories-list" class="memory-list"></div>
           </div>
@@ -332,19 +332,26 @@
         <div class="chat-main card">
           <div class="card-header" style="margin-bottom:10px;">
             <div>
-              <h2 id="chat-session-title">AI 调研追问助手（DeepSeek ReAct + 7 个本地查库工具）</h2>
-              <p id="chat-summary-banner" class="hint">可直接对已体检交易员、历史成交、模拟跟单现状与 4h 复盘记录任意多轮追问，或让 AI 记住你的长期偏好</p>
+              <h2 id="chat-session-title">V3 AI 调研助手（SSE 流式 · 模型路由 · Subagent · GenUI）</h2>
+              <p id="chat-summary-banner" class="hint">支持自动路由 deepseek-reasoner、渐进加载 Skills、隔离 Subagent 深挖与受控模拟盘确认卡片</p>
             </div>
-            <label class="checkbox-label" style="font-size:12px;">
-              <input type="checkbox" id="chat-use-deepseek" checked />
-              启用 DeepSeek Tool Calling
-            </label>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <select id="chat-route-mode" class="compact-select" style="min-width:175px;">
+                <option value="auto" selected>模型路由：自动 (Auto)</option>
+                <option value="chat">强制高速 (deepseek-chat)</option>
+                <option value="reasoner">深度推理 (deepseek-reasoner)</option>
+              </select>
+              <label class="checkbox-label" style="font-size:12px;">
+                <input type="checkbox" id="chat-use-deepseek" checked />
+                启用 DeepSeek 流式
+              </label>
+            </div>
           </div>
 
           <div class="demo-chips" id="chat-quick-prompts">
-            <button type="button" class="chip chat-prompt-chip">帮我查本地评分最高的 5 名交易员并对比优缺点</button>
-            <button type="button" class="chip chat-prompt-chip">为什么 flimsydragon5514 和 streajjkti888 被判 AVOID？</button>
-            <button type="button" class="chip chat-prompt-chip">汇报当前智能模拟跟单组合的净值、盈利情况和 AI 复盘结果</button>
+            <button type="button" class="chip chat-prompt-chip">用子代理深挖对比 Hauchn、TheReturnOfDarthMaul 和 wangyou1288 的风险与互补性</button>
+            <button type="button" class="chip chat-prompt-chip">结合电竞机跟技能，建议把 0xc8b9a3 加入 15s 模拟跟单（分配 500 美元）并弹出确认卡片</button>
+            <button type="button" class="chip chat-prompt-chip">汇报当前智能模拟跟单组合的净值分布、盈利情况和历史情景教训</button>
             <button type="button" class="chip chat-prompt-chip">记住我的长期偏好：总跟单资金 8000 美元，单市场不超 4%，绝不碰体育高频滚球</button>
           </div>
 
@@ -418,6 +425,7 @@
                   <th>节点</th>
                   <th>模型 / Prompt</th>
                   <th>Tokens (In/Out)</th>
+                  <th>Cache 命中</th>
                   <th>耗时</th>
                   <th>状态</th>
                 </tr>
@@ -507,6 +515,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

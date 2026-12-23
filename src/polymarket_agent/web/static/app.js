@@ -929,6 +929,84 @@ async function loadChatSessions() {
   }
 }
 
+function renderGenUiWidgetHtml(widget, idx = 0) {
+  if (!widget || !widget.widget_type) return "";
+  if (widget.widget_type === "trader_score_chart") {
+    const rows = (widget.items || [])
+      .map(
+        (it) => `
+        <div class="genui-bar-row">
+          <div class="genui-bar-head">
+            <span><strong>${escapeHtml(it.label)}</strong> <span class="badge">${escapeHtml(it.tag)}</span></span>
+            <span class="mono">${Number(it.score).toFixed(1)}分 · 延迟收益 ${fmtUsd(it.delayed_pnl)}</span>
+          </div>
+          <div class="genui-bar-track"><div class="genui-bar-fill" style="width:${Math.min(100, Number(it.score))}%"></div></div>
+        </div>`
+      )
+      .join("");
+    return `<div class="genui-widget"><div class="genui-widget-title">📊 ${escapeHtml(widget.title || "交易员评分对比")}</div>${rows}</div>`;
+  }
+  if (widget.widget_type === "copy_portfolio_chart") {
+    const items = widget.items || [];
+    const maxEq = Math.max(1, ...items.map((x) => Number(x.equity_usd || 0)));
+    const rows = items
+      .map((it) => {
+        const pct = Math.min(100, Math.round((Number(it.equity_usd || 0) / maxEq) * 100));
+        return `
+          <div class="genui-bar-row">
+            <div class="genui-bar-head">
+              <span><strong>${escapeHtml(it.display_name)}</strong> (${escapeHtml(it.status)})</span>
+              <span class="${Number(it.pnl_usd) >= 0 ? "pos" : "neg"}">${fmtUsd(it.equity_usd)} (${fmtUsd(it.pnl_usd)})</span>
+            </div>
+            <div class="genui-bar-track"><div class="genui-bar-fill" style="width:${pct}%"></div></div>
+          </div>`;
+      })
+      .join("");
+    return `<div class="genui-widget"><div class="genui-widget-title">📈 ${escapeHtml(widget.title || "模拟盘净值分布")}</div>${rows}</div>`;
+  }
+  if (widget.widget_type === "action_confirm_card" && widget.proposal) {
+    const p = widget.proposal;
+    const encoded = encodeURIComponent(JSON.stringify(p));
+    return `
+      <div class="genui-widget genui-confirm-card">
+        <div class="genui-widget-title">🛡️ ${escapeHtml(widget.title || "待人工确认操盘卡片")}</div>
+        <div style="font-size:12.5px;margin-bottom:6px;">
+          动作: <span class="badge badge-warn">${escapeHtml(p.action_type)}</span> · 目标: <strong>${escapeHtml(p.display_name || p.target_trader)}</strong>
+        </div>
+        <div style="font-size:12px;color:#fde68a;margin-bottom:6px;">理由：${escapeHtml(p.reason || "-")}</div>
+        <div class="mono" style="margin-bottom:8px;">参数：${escapeHtml(JSON.stringify(p.params || {}))}</div>
+        <button type="button" class="btn btn-warning btn-sm btn-exec-proposal" data-proposal="${encoded}">✓ 确认执行此操作</button>
+        <span class="mono proposal-status" style="margin-left:8px;"></span>
+      </div>`;
+  }
+  return "";
+}
+
+function bindGenUiButtons(containerEl) {
+  containerEl.querySelectorAll(".btn-exec-proposal").forEach((btn) => {
+    if (btn.dataset.bound === "1") return;
+    btn.dataset.bound = "1";
+    btn.addEventListener("click", async () => {
+      const statusEl = btn.parentElement.querySelector(".proposal-status");
+      try {
+        btn.disabled = true;
+        statusEl.textContent = "执行中...";
+        const proposal = JSON.parse(decodeURIComponent(btn.dataset.proposal));
+        const res = await apiFetch("/api/chat/actions/execute", {
+          method: "POST",
+          body: JSON.stringify({ proposal }),
+        });
+        statusEl.textContent = `✓ ${res.message || "已生效"}`;
+        btn.textContent = "已执行";
+        loadHealth();
+      } catch (err) {
+        btn.disabled = false;
+        statusEl.textContent = `✕ 失败: ${err.message}`;
+      }
+    });
+  });
+}
+
 async function loadSessionMessages(sessionId) {
   state.activeSessionId = sessionId;
   document.querySelectorAll(".session-item").forEach((el) => {
@@ -936,15 +1014,15 @@ async function loadSessionMessages(sessionId) {
   });
   const data = await apiFetch(`/api/chat/sessions/${encodeURIComponent(sessionId)}`);
   const sess = data.session || {};
-  $("chat-session-title").textContent = sess.title || "AI 调研追问助手";
+  $("chat-session-title").textContent = sess.title || "V3 AI 调研助手";
   $("chat-summary-banner").textContent = sess.summary
     ? `【已触发上下文滚动压缩摘要】${sess.summary}`
-    : "可直接对已体检交易员、历史成交、模拟跟单现状与 4h 复盘记录任意多轮追问，或让 AI 记住你的长期偏好";
+    : "支持自动路由 deepseek-reasoner、渐进加载 Skills、隔离 Subagent 深挖与受控模拟盘确认卡片";
 
   const box = $("chat-messages");
   const msgs = data.messages || [];
   if (msgs.length === 0) {
-    box.innerHTML = `<div class="hint" style="margin:auto;text-align:center;">开始提问吧！例如点击上方快捷问题，AI 将自动调用本地 SQLite 工具精准查询并回答。</div>`;
+    box.innerHTML = `<div class="hint" style="margin:auto;text-align:center;">开始提问吧！点击上方快捷问题体验 SSE 流式、深度推理链、子代理隔离与交互确认卡片。</div>`;
     return;
   }
 
@@ -952,50 +1030,89 @@ async function loadSessionMessages(sessionId) {
     .map((m) => {
       const meta = m.meta || {};
       const traces = meta.tool_traces || [];
+      const widgets = meta.ui_widgets || [];
+      const reasoning = meta.reasoning_content || "";
+      const cachePct = meta.cache_hit_rate ? `${(Number(meta.cache_hit_rate) * 100).toFixed(0)}%` : "0%";
+
+      const reasoningHtml = reasoning
+        ? `<details class="reasoning-box"><summary>🧠 深度思考链 (${reasoning.length} 字)</summary><div class="reasoning-body">${escapeHtml(reasoning)}</div></details>`
+        : "";
       const traceHtml =
         traces.length > 0
           ? `<details class="tool-trace-box">
-              <summary>🔧 本轮调用了 ${traces.length} 次本地工具 ${meta.token_usage?.total_tokens ? `· Tokens: ${meta.token_usage.total_tokens}` : ""} ${meta.compacted ? "· 已压缩早期上下文" : ""}</summary>
+              <summary>🔧 本轮调用 ${traces.length} 次工具 ${meta.token_usage?.total_tokens ? `· Tokens: ${meta.token_usage.total_tokens} · Cache命中 ${cachePct}` : ""} ${meta.compacted ? "· 已压缩上下文" : ""}</summary>
               ${traces
                 .map(
                   (t) =>
-                    `<div class="tool-trace-item">• <strong>${escapeHtml(t.tool)}</strong>(${escapeHtml(JSON.stringify(t.arguments || {}))}) ${t.latency_ms !== undefined ? `[${t.latency_ms}ms]` : ""}</div>`
+                    `<div class="tool-trace-item">• <strong>${escapeHtml(t.tool)}</strong>(${escapeHtml(JSON.stringify(t.arguments || {}))}) ${t.latency_ms !== undefined ? `[${t.latency_ms}ms]` : ""} ${t.hook_tags ? `<code>[${escapeHtml(t.hook_tags.join(","))}]</code>` : ""}</div>`
                 )
                 .join("")}
             </details>`
           : "";
+      const widgetsHtml = widgets.map((w, i) => renderGenUiWidgetHtml(w, i)).join("");
       const footerHtml =
         m.role === "assistant" && meta.model
-          ? `<div class="mono" style="margin-top:6px;font-size:11px;">${escapeHtml(meta.model)} · ${fmtTime(m.created_at)}</div>`
+          ? `<div class="mono" style="margin-top:6px;font-size:11px;">${escapeHtml(meta.model)} ${meta.route_reason ? `(${escapeHtml(meta.route_reason)})` : ""} · ${fmtTime(m.created_at)}</div>`
           : "";
-      return `<div class="chat-bubble ${escapeHtml(m.role)}">${traceHtml}<div>${escapeHtml(m.content)}</div>${footerHtml}</div>`;
+      return `<div class="chat-bubble ${escapeHtml(m.role)}">${reasoningHtml}${traceHtml}${widgetsHtml}<div>${escapeHtml(m.content)}</div>${footerHtml}</div>`;
     })
     .join("");
+  bindGenUiButtons(box);
   box.scrollTop = box.scrollHeight;
 }
 
 async function loadMemories() {
   try {
     const res = await apiFetch("/api/memories");
-    const items = res.memories || [];
+    const semantic = res.memories || [];
+    const episodic = res.episodic || [];
+    const procedural = res.procedural || [];
+    const skills = res.skills || [];
     const wrap = $("memories-list");
-    if (items.length === 0) {
-      wrap.innerHTML = `<div class="hint">暂无长期记忆。可在上方添加，或在对话中直接说“记住我偏好...”。</div>`;
-      return;
+
+    const sections = [];
+    if (semantic.length) {
+      sections.push(`<div class="mem-section-label">语义记忆 Semantic (${semantic.length})</div>`);
+      semantic.forEach((m) => {
+        sections.push(`
+          <div class="memory-item">
+            <div>
+              <span class="badge">${escapeHtml(m.category)}</span> <strong>${escapeHtml(m.mem_key)}</strong>
+              <div style="margin-top:3px;color:#cbd5e1;">${escapeHtml(m.mem_value)}</div>
+            </div>
+            <button type="button" class="btn btn-secondary btn-del-mem" data-mid="${m.id}">✕</button>
+          </div>`);
+      });
     }
-    wrap.innerHTML = items
-      .map(
-        (m) => `
-        <div class="memory-item">
-          <div>
-            <span class="badge">${escapeHtml(m.category)}</span> <strong>${escapeHtml(m.mem_key)}</strong>
-            <div style="margin-top:3px;color:#cbd5e1;">${escapeHtml(m.mem_value)}</div>
-            <div class="mono" style="font-size:10px;">来源: ${escapeHtml(m.source)}</div>
-          </div>
-          <button type="button" class="btn btn-secondary btn-del-mem" data-mid="${m.id}">✕</button>
-        </div>`
-      )
-      .join("");
+    if (episodic.length) {
+      sections.push(`<div class="mem-section-label">情景教训 Episodic (${episodic.length})</div>`);
+      episodic.slice(0, 6).forEach((e) => {
+        sections.push(`
+          <div class="memory-item">
+            <div>
+              <span class="badge badge-warn">${escapeHtml(e.outcome_tag)}</span> <strong>${escapeHtml(e.title)}</strong>
+              <div style="margin-top:3px;color:#cbd5e1;">${escapeHtml(e.lesson.slice(0, 110))}</div>
+            </div>
+          </div>`);
+      });
+    }
+    if (procedural.length) {
+      sections.push(`<div class="mem-section-label">程序规则 Procedural (${procedural.length})</div>`);
+      procedural.slice(0, 5).forEach((p) => {
+        sections.push(`
+          <div class="memory-item">
+            <div><strong>${escapeHtml(p.rule_key)}</strong><div style="margin-top:3px;color:#cbd5e1;">${escapeHtml(p.rule_text)}</div></div>
+          </div>`);
+      });
+    }
+    if (skills.length) {
+      sections.push(`<div class="mem-section-label">按需 Skills (${skills.length})</div>`);
+      skills.forEach((s) => {
+        sections.push(`<div class="memory-item"><div><span class="badge badge-pass">${escapeHtml(s.name)}</span><div style="margin-top:3px;color:#94a3b8;">${escapeHtml(s.description)}</div></div></div>`);
+      });
+    }
+
+    wrap.innerHTML = sections.length ? sections.join("") : `<div class="hint">暂无记忆，可在上方写入或在对话中让 AI 自动记住。</div>`;
     wrap.querySelectorAll(".btn-del-mem").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await apiFetch(`/api/memories/${btn.dataset.mid}/delete`, { method: "POST" });
@@ -1015,31 +1132,105 @@ async function sendChatPrompt(text) {
   }
   const sid = state.activeSessionId;
   const box = $("chat-messages");
-  const pending = document.createElement("div");
-  pending.className = "chat-bubble user";
-  pending.textContent = text;
-  box.appendChild(pending);
+  if (box.querySelector(".hint")) box.innerHTML = "";
 
-  const thinking = document.createElement("div");
-  thinking.className = "chat-bubble assistant";
-  thinking.textContent = "思考并调用查库工具中...";
-  box.appendChild(thinking);
+  const userEl = document.createElement("div");
+  userEl.className = "chat-bubble user";
+  userEl.textContent = text;
+  box.appendChild(userEl);
+
+  const botEl = document.createElement("div");
+  botEl.className = "chat-bubble assistant";
+  botEl.innerHTML = `
+    <div class="live-route mono" style="margin-bottom:6px;color:#60a5fa;">连接流式引擎中...</div>
+    <details class="reasoning-box hidden"><summary>🧠 深度思考链（实时流式）</summary><div class="reasoning-body"></div></details>
+    <div class="live-tools"></div>
+    <div class="live-widgets"></div>
+    <div class="live-content"></div>
+  `;
+  box.appendChild(botEl);
   box.scrollTop = box.scrollHeight;
+
+  const routeEl = botEl.querySelector(".live-route");
+  const rBox = botEl.querySelector(".reasoning-box");
+  const rBody = botEl.querySelector(".reasoning-body");
+  const toolsEl = botEl.querySelector(".live-tools");
+  const widgetsEl = botEl.querySelector(".live-widgets");
+  const contentEl = botEl.querySelector(".live-content");
 
   $("btn-send-chat").disabled = true;
   try {
-    await apiFetch(`/api/chat/sessions/${encodeURIComponent(sid)}/messages`, {
+    const resp = await fetch(`/api/chat/sessions/${encodeURIComponent(sid)}/stream`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         message: text,
         use_deepseek: $("chat-use-deepseek").checked,
+        route_mode: $("chat-route-mode").value,
       }),
     });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const handleSseBlock = (block) => {
+      let evName = "message";
+      let dataStr = "";
+      block.split("\n").forEach((line) => {
+        if (line.startsWith("event:")) evName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+      });
+      if (!dataStr) return;
+      const payload = JSON.parse(dataStr);
+
+      if (evName === "route_selected") {
+        routeEl.textContent = `⚡ 路由: ${payload.model} · ${payload.reason}`;
+      } else if (evName === "memory_recalled") {
+        routeEl.textContent += ` · 召回 ${payload.count} 条三层记忆`;
+      } else if (evName === "reasoning_delta") {
+        rBox.classList.remove("hidden");
+        rBox.open = true;
+        rBody.textContent += payload.delta;
+        rBody.scrollTop = rBody.scrollHeight;
+      } else if (evName === "tool_start") {
+        const div = document.createElement("div");
+        div.className = "tool-trace-box";
+        div.textContent = `🔧 正在调用 ${payload.tool}(${JSON.stringify(payload.arguments || {})})...`;
+        toolsEl.appendChild(div);
+      } else if (evName === "tool_end") {
+        const div = document.createElement("div");
+        div.className = "tool-trace-box";
+        div.textContent = `✓ ${payload.tool} [${payload.latency_ms}ms] Hooks:[${(payload.hook_tags || []).join(",")}]`;
+        toolsEl.appendChild(div);
+      } else if (evName === "ui_widget") {
+        const wDiv = document.createElement("div");
+        wDiv.innerHTML = renderGenUiWidgetHtml(payload);
+        widgetsEl.appendChild(wDiv);
+        bindGenUiButtons(wDiv);
+      } else if (evName === "token_delta") {
+        contentEl.textContent += payload.delta;
+      } else if (evName === "error") {
+        contentEl.textContent += `\n[错误] ${payload.error}`;
+      }
+      box.scrollTop = box.scrollHeight;
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+      parts.forEach(handleSseBlock);
+    }
+
     await loadChatSessions();
     await loadMemories();
     loadHealth();
   } catch (err) {
-    thinking.textContent = `发送失败：${err.message}`;
+    contentEl.textContent = `发送失败：${err.message}`;
   } finally {
     $("btn-send-chat").disabled = false;
   }
@@ -1100,17 +1291,23 @@ async function loadHistoryPanel() {
     const trBody = $("traces-history-tbody");
     trBody.innerHTML = (tracesRes.traces || [])
       .map(
-        (tr) => `
+        (tr) => {
+          const hit = Number(tr.cache_hit_tokens || 0);
+          const pt = Number(tr.prompt_tokens || 0);
+          const hitPct = pt > 0 ? `${Math.round((hit / pt) * 100)}%` : "-";
+          return `
         <tr>
           <td>#${tr.id}</td>
           <td class="mono">${escapeHtml(tr.trace_type)}</td>
           <td class="mono">${escapeHtml(tr.model)} (${escapeHtml(tr.prompt_version)})</td>
           <td class="mono">${tr.prompt_tokens} / ${tr.completion_tokens}</td>
+          <td class="mono">${hit > 0 ? `${hit} (${hitPct})` : hitPct}</td>
           <td class="mono">${tr.latency_ms}ms</td>
           <td>${tr.error ? `<span class="badge badge-reject">ERR</span>` : `<span class="badge badge-pass">OK</span>`}</td>
-        </tr>`
+        </tr>`;
+        }
       )
-      .join("") || `<tr><td colspan="6" class="hint">暂无 LLM Trace 记录</td></tr>`;
+      .join("") || `<tr><td colspan="7" class="hint">暂无 LLM Trace 记录</td></tr>`;
   } catch (err) {
     console.error("Failed loading history:", err);
   }

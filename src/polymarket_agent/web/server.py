@@ -147,6 +147,45 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
 
+    def _stream_chat_sse(
+        self, session_id: str, *, message: str, use_deepseek: bool = True, route_mode: str = "auto"
+    ) -> None:
+        """建立 `text/event-stream` 响应流，实时推送路由决策、工具审计、思考链、回答文本与 GenUI 卡片。
+
+        Args:
+            session_id: 目标会话 ID。
+            message: 用户提问内容。
+            use_deepseek: 是否调用真实 DeepSeek。
+            route_mode: 模型路由策略（`auto` / `chat` / `reasoner`）。
+        """
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        try:
+            for event_name, payload in self.server.chat_agent.stream_send_message(
+                session_id=session_id,
+                user_message=message,
+                use_deepseek=use_deepseek,
+                route_mode=route_mode,
+            ):
+                chunk = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as exc:
+            err_chunk = f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n".encode("utf-8")
+            try:
+                self.wfile.write(err_chunk)
+                self.wfile.flush()
+            except Exception:
+                pass
+
     def do_GET(self) -> None:
         """路由分发所有 GET 请求：静态页面、健康检查、任务/报告/日志查询与 SSE 流。"""
         parsed = urllib.parse.urlparse(self.path)
@@ -173,10 +212,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 {
                     "status": "ok",
-                    "version": "v2",
+                    "version": "v3",
                     "deepseek_configured": deepseek_ok,
                     "deepseek_model": cfg.deepseek_model,
                     "workflow_nodes": BATCH_WORKFLOW_NODES,
+                    "skills": self.server.chat_agent.skills.list_index(),
                     "demo_cases": [
                         {"key": c.key, "label": c.label, "address": c.address} for c in cases.values()
                     ],
@@ -188,6 +228,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         "copy_active_count": len(self.server.store.list_copy_subscriptions(status="active")),
                         "sessions_count": len(self.server.store.list_chat_sessions(limit=200)),
                         "memories_count": len(self.server.store.list_user_memories()),
+                        "episodic_count": len(self.server.store.list_episodic_memories(limit=100)),
+                        "procedural_count": len(self.server.store.list_procedural_rules(limit=100)),
                     },
                 }
             )
@@ -275,7 +317,14 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/memories":
-            self._send_json({"memories": self.server.store.list_user_memories()})
+            self._send_json(
+                {
+                    "memories": self.server.store.list_user_memories(),
+                    "episodic": self.server.store.list_episodic_memories(limit=25),
+                    "procedural": self.server.store.list_procedural_rules(limit=25),
+                    "skills": self.server.chat_agent.skills.list_index(),
+                }
+            )
             return
 
         self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
@@ -375,17 +424,35 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._send_json(session, status=HTTPStatus.CREATED)
             return
 
+        if path == "/api/chat/actions/execute":
+            try:
+                proposal = body.get("proposal") if isinstance(body.get("proposal"), dict) else body
+                res = self.server.chat_agent.execute_confirmed_action(proposal)
+                self._send_json(res, status=HTTPStatus.OK)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
         if path.startswith("/api/chat/sessions/"):
             rest = path.removeprefix("/api/chat/sessions/").strip("/")
             parts = rest.split("/")
             try:
                 if len(parts) == 2:
                     session_id, action = parts[0], parts[1]
+                    if action == "stream":
+                        self._stream_chat_sse(
+                            session_id,
+                            message=str(body.get("message") or ""),
+                            use_deepseek=bool(body.get("use_deepseek", True)),
+                            route_mode=str(body.get("route_mode") or "auto"),
+                        )
+                        return
                     if action == "messages":
                         res = self.server.chat_agent.send_message(
                             session_id=session_id,
                             user_message=str(body.get("message") or ""),
                             use_deepseek=bool(body.get("use_deepseek", True)),
+                            route_mode=str(body.get("route_mode") or "auto"),
                         )
                         self._send_json(res, status=HTTPStatus.OK)
                         return
@@ -453,6 +520,7 @@ def create_web_server(
     chat_agent = ResearchChatAgent(config=config, store=db, copy_engine=copy_engine)
     if start_scheduler:
         copy_scheduler.start()
+        manager.recover_interrupted_tasks()
     return AgentHTTPServer(
         (host, port),
         config=config,

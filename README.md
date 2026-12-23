@@ -1,46 +1,37 @@
-# Polymarket 跟单交易员调研助手 Agent（V2 完整版）
+# Polymarket 跟单交易员调研助手 Agent（V3 前沿全栈版）
 
-基于 **Python（零第三方依赖）+ DeepSeek** 从 0 构建的 Polymarket 跟单交易员调研与智能模拟跟单系统，完整落地 Agent 工程五大核心模块：
+基于 **Python（零第三方依赖）+ DeepSeek** 从 0 构建的 Polymarket 跟单交易员调研与智能模拟跟单系统，完整落地现代 Agent 工程全套核心与前沿技术：
 
-1. **工作流编排（Workflow Orchestration）**：5 节点显式状态机（`意图解析 → 拉取候选池 → 量化筛选与画像 → 人工复核 HITL → 组合对比研报`），每步刷新 SQLite Checkpoint，支持断点恢复与人工勾选门禁。
-2. **异步长任务（Async Long-Running Tasks）**：后台线程池调度 + 无竞态 SSE 实时进度流 + 一键取消 + **每 4 小时自动复盘后台守护调度器**。
-3. **智能模拟跟单（Paper Copy-Trading & 4h AI 复盘）**：支持将分析好的交易员一键加入模拟跟单池，自动同步真实 Polymarket 成交并计算延迟滑点、板块黑名单拦截与模拟净值；每 4 小时由 DeepSeek 自动复盘，智能决定 `KEEP` / `ADJUST_PARAMS` / `PAUSE` / `STOP`（附带最大回撤代码级硬熔断）。
-4. **会话管理与多轮 Tool Calling（V2 新增）**：支持多会话持久化、同会话互斥锁、DeepSeek 原生 Function Calling（7 个本地 SQLite 查库与记忆工具）以及前端可折叠的工具调用轨迹可视化。
-5. **记忆与上下文管理 + PromptOps（V2 完善）**：
-   - **跨会话长期记忆**：`user_memories` 自动注入 System Prompt，支持手动增删或在对话中让 AI 自动保存偏好与黑白名单。
-   - **短期上下文滚动压缩**：超限时自动将早期对话压缩为 `session.summary`，保留最近轮次原文，防止长聊爆上下文。
-   - **PromptOps 与可观测性**：4 个版本化 Markdown 模板（`prompts/*_v1.md`）、严格 JSON Schema 校验、全链路 `llm_traces` Token/耗时日志与 6 类交易员自动化回归评测。
+## 核心架构与前沿 Agent 技术全景
+
+1. **标准 MCP Server（Model Context Protocol）**：[mcp/server.py](src/polymarket_agent/mcp/server.py) 实现标准 JSON-RPC 2.0 over stdio（`tools` / `resources` / `prompts` 三大原语），可通过 `pm-agent mcp` 直接挂载给外部 MCP 客户端复用。
+2. **Skills 渐进式披露（Progressive Disclosure）**：[skills/](skills/) 下内置 3 套专家技能包（`quant_audit`、`esports_bot_copy`、`risk_review_guard`），System Prompt 仅放一句话索引，命中领域时通过 `load_skill` 按需加载。
+3. **Hooks 策略中间件（Policy-as-Code）**：[chat/hooks.py](src/polymarket_agent/chat/hooks.py) 在工具执行前后统一实施密钥防泄露拦截、参数边界钳制、输出脱敏裁剪与写操作人工确认门禁。
+4. **Prompt Caching 前缀优化 + 自适应模型路由**：[chat/router.py](src/polymarket_agent/chat/router.py) 在 `deepseek-chat` 与 `deepseek-reasoner` 间自动分流；静态 System Prompt 严格锁定首位最大化命中 DeepSeek KV-Cache，`llm_traces` 实时监控缓存命中率与思维链长度。
+5. **三层认知记忆 + SQLite FTS5 混合检索**：[storage/sqlite_store.py](src/polymarket_agent/storage/sqlite_store.py) 覆盖 Semantic（用户偏好）、Episodic（4h 复盘自动沉淀的历史教训）与 Procedural（方法论规则），支持 BM25 + 中文二元组混合召回与会话上下文滚动压缩。
+6. **Subagent 上下文隔离**：[chat/subagent.py](src/polymarket_agent/chat/subagent.py) 在独立上下文中深挖多位交易员档案，仅回传精炼简报，不污染主会话。
+7. **Chat SSE 逐字流式 + Generative UI 交互操盘卡**：[web/static/app.js](src/polymarket_agent/web/static/app.js) 实时流式展示思考链、工具审计轨迹、评分/净值可视化柱图与带二次确认按钮的模拟盘操盘卡片。
+8. **Durable Execution 启动自愈 + Trajectory Eval 零幻觉评测**：服务重启自动从 SQLite Checkpoint 恢复中断任务；`eval-trajectory` 端到端检验工具路由、Hooks 拦截、Skills、Subagent、MCP 协议与数字零幻觉（Groundedness）。
 
 ---
 
 ## 快速启动
 
-### 1. 配置 DeepSeek API Key
-
 ```bash
+# 1. 配置 DeepSeek Key
 cp .env.example .env
-# 编辑 .env，填入 DEEPSEEK_API_KEY=sk-...
-```
 
-### 2. 启动 V2 可视化 Web 研究台
-
-```bash
+# 2. 启动 V3 可视化研究台（含每 4 小时自动复盘守护 + 启动自愈）
 PYTHONPATH=src python3 -m polymarket_agent.cli serve --host 127.0.0.1 --port 8765
-```
 
-在浏览器打开 `http://127.0.0.1:8765` 即可使用 5 大功能页签：
-- **批量海选工作流 (HITL)** · **单地址深度体检** · **智能模拟跟单 (4h AI 复盘)** · **AI 对话助手 (多轮追问 & 记忆)** · **历史任务与 LLM 追踪**
+# 3. 以标准 MCP Server (stdio) 启动，接入 Claude / Cursor / Antigravity 等客户端
+PYTHONPATH=src python3 -m polymarket_agent.cli mcp
 
-### 3. CLI 与自动化测试
-
-```bash
-# 运行 6 类典型交易员回归评测
+# 4. 运行 6 类交易员风控回归评测 & V3 轨迹级零幻觉评测
 PYTHONPATH=src python3 -m polymarket_agent.cli eval
+PYTHONPATH=src python3 -m polymarket_agent.cli eval-trajectory
 
-# 在线体检单个真实 Polymarket 钱包地址（Polymarket Data API v2）
-PYTHONPATH=src python3 -m polymarket_agent.cli inspect 0x目标钱包地址 --delay 60 --capital 5000
-
-# 运行全量自动化测试（V0 + V1 + 模拟跟单 + V2 对话与记忆）
+# 5. 运行全部单元测试（V0 + V1 + 模拟跟单 + V2 + V3）
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 

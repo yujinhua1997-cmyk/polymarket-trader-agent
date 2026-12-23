@@ -728,6 +728,20 @@ class CopyTradingEngine:
         saved_reviews = self.store.list_copy_reviews(sub_id, limit=1)
         review_record = saved_reviews[0] if saved_reviews else {"id": review_id, **decision}
 
+        # V3 情景记忆沉淀：每当 4h AI 复盘触发调参、暂停或停止，自动沉淀一条历史教训供未来对话检索
+        if action in ("ADJUST_PARAMS", "PAUSE", "STOP"):
+            self.store.add_episodic_memory(
+                title=f"模拟跟单复盘({action}) · {sub['display_name']}",
+                address=sub["address"],
+                outcome_tag=action,
+                lesson=decision["summary"],
+                metrics={
+                    "paper_roi": post_metrics["paper_roi"],
+                    "max_drawdown_pct": post_metrics["max_drawdown_pct"],
+                    "avg_slippage_cents": post_metrics["avg_slippage_cents"],
+                },
+            )
+
         return {"subscription": updated_sub, "review": review_record}
 
     def apply_review_decision(self, sub_id: str, review_id: int) -> dict[str, Any]:

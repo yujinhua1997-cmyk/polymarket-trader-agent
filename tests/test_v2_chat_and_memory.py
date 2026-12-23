@@ -94,7 +94,7 @@ class TestV2ChatAndMemory(unittest.TestCase):
         self.assertEqual(len(r7["memories"]), 1)
 
     def test_long_term_memory_is_injected_into_system_prompt(self) -> None:
-        """验证跨会话长期记忆会自动注入到新会话的 System Prompt 中。"""
+        """验证跨会话长期记忆会通过 FTS5 召回并以 KV-Cache 友好方式注入对话上下文。"""
         self.store.upsert_user_memory(
             category="risk_rule",
             mem_key="no_sports_scalp",
@@ -102,10 +102,12 @@ class TestV2ChatAndMemory(unittest.TestCase):
             source="user",
         )
         sess = self.agent.create_session("记忆注入测试")
-        self.store.append_chat_message(session_id=sess["session_id"], role="user", content="你好")
-        api_msgs = self.agent._build_api_messages(sess)
+        self.store.append_chat_message(session_id=sess["session_id"], role="user", content="体育滚球能不能跟？")
+        dyn_ctx, hits = self.agent._format_dynamic_memory_context(sess, "体育滚球能不能跟？")
+        api_msgs = self.agent._build_api_messages(sess, dynamic_context=dyn_ctx)
         self.assertEqual(api_msgs[0]["role"], "system")
-        self.assertIn("绝不跟单高频体育滚球账号", api_msgs[0]["content"])
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertTrue(any("绝不跟单高频体育滚球账号" in m["content"] for m in api_msgs))
 
     def test_context_compaction_triggers_when_window_exceeds_threshold(self) -> None:
         """验证多轮长聊超过阈值时自动触发滚动摘要压缩，更新 `summary` 与水位线。"""

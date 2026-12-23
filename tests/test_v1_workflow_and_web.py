@@ -81,7 +81,7 @@ class TestV1WorkflowAndWeb(unittest.TestCase):
 
         status, health = self._http_json("/api/health")
         self.assertEqual(status, 200)
-        self.assertIn(health["version"], ("v1", "v2-copy", "v2"))
+        self.assertIn(health["version"], ("v1", "v2-copy", "v2", "v3"))
         self.assertEqual(len(health["workflow_nodes"]), 5)
         self.assertEqual(len(health["demo_cases"]), 6)
 

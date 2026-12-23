@@ -11,6 +11,8 @@ from polymarket_agent.clients.deepseek import DeepSeekAPIError
 from polymarket_agent.clients.polymarket import PolymarketAPIError
 from polymarket_agent.config import AppConfig, CopyConstraints
 from polymarket_agent.demo_data import get_demo_cases
+from polymarket_agent.evals.trajectory_eval import run_trajectory_eval_suite
+from polymarket_agent.mcp.server import PolymarketMCPServer
 from polymarket_agent.storage.sqlite_store import SQLiteStore
 from polymarket_agent.web.server import create_web_server
 from polymarket_agent.workflows.inspect_trader import (
@@ -71,10 +73,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hist = sub.add_parser("history", help="查看本地 SQLite 已保存的历史体检记录")
     p_hist.add_argument("--limit", type=int, default=10, help="展示条数（默认 10）")
 
-    # 5. serve (V1 Web Dashboard + REST + SSE server)
-    p_serve = sub.add_parser("serve", help="启动 V1 可视化 Web 研究台与异步工作流服务")
+    # 5. serve (V3 Web Dashboard + REST + SSE server)
+    p_serve = sub.add_parser("serve", help="启动 V3 可视化 Web 研究台与异步工作流服务")
     p_serve.add_argument("--host", default="127.0.0.1", help="监听主机地址（默认 127.0.0.1）")
     p_serve.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+
+    # 6. mcp (Model Context Protocol stdio server)
+    sub.add_parser("mcp", help="以标准 MCP (JSON-RPC 2.0 over stdio) 服务端模式启动")
+
+    # 7. eval-trajectory (V3 agent trajectory & groundedness eval suite)
+    sub.add_parser("eval-trajectory", help="运行 V3 轨迹级评测（工具选型、Hooks 拦截、Skills、Subagent、MCP、零幻觉）")
 
     return parser
 
@@ -204,6 +212,23 @@ def main(argv: list[str] | None = None) -> int:
             server.task_manager.shutdown()
             server.server_close()
         return 0
+
+    if args.command == "mcp":
+        mcp_server = PolymarketMCPServer(config=config)
+        mcp_server.serve_stdio()
+        return 0
+
+    if args.command == "eval-trajectory":
+        checks = run_trajectory_eval_suite(Path.cwd())
+        passed_all = True
+        print(f"Running V3 Trajectory Eval Suite ({len(checks)} checks)...\n")
+        for c in checks:
+            tag = "PASS" if c.passed else "FAIL"
+            if not c.passed:
+                passed_all = False
+            print(f"[{tag}] {c.name:<36} | {c.detail}")
+        print("\nTrajectory Eval result:", "ALL PASSED" if passed_all else "FAILED")
+        return 0 if passed_all else 1
 
     return 0
 

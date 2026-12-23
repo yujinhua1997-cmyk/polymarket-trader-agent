@@ -222,6 +222,28 @@ CREATE TABLE IF NOT EXISTS user_memories (
 
 CREATE INDEX IF NOT EXISTS idx_user_memories_cat
     ON user_memories (category, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS episodic_memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT '',
+    outcome_tag TEXT NOT NULL DEFAULT 'lesson',
+    lesson TEXT NOT NULL,
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_episodic_created
+    ON episodic_memories (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS procedural_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_key TEXT NOT NULL UNIQUE,
+    rule_text TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.8,
+    source TEXT NOT NULL DEFAULT 'reflection',
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -251,9 +273,29 @@ class SQLiteStore:
             conn.close()
 
     def _init_db(self) -> None:
-        """执行建表 DDL 脚本，幂等初始化全部表结构与索引。"""
+        """执行建表 DDL、幂等列迁移（缓存命中监控）及可选 FTS5 全文检索索引初始化。"""
         with self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            # 幂等升级旧库 llm_traces 表，增加 DeepSeek 前缀缓存命中与推理链统计字段
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(llm_traces)").fetchall()}
+            if "cache_hit_tokens" not in cols:
+                conn.execute("ALTER TABLE llm_traces ADD COLUMN cache_hit_tokens INTEGER DEFAULT 0")
+            if "cache_miss_tokens" not in cols:
+                conn.execute("ALTER TABLE llm_traces ADD COLUMN cache_miss_tokens INTEGER DEFAULT 0")
+            if "reasoning_chars" not in cols:
+                conn.execute("ALTER TABLE llm_traces ADD COLUMN reasoning_chars INTEGER DEFAULT 0")
+            # 尝试初始化 SQLite 原生 FTS5 虚拟表（用于零依赖 BM25 记忆检索）
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                        layer, ref_id UNINDEXED, title, body
+                    )
+                    """
+                )
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
 
     def upsert_trades(self, trades: list[Trade]) -> int:
         """批量写入或覆盖交易员的历史成交流水缓存。
@@ -460,20 +502,26 @@ class SQLiteStore:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         total_tokens: int = 0,
+        cache_hit_tokens: int = 0,
+        cache_miss_tokens: int = 0,
+        reasoning_chars: int = 0,
         latency_ms: int = 0,
         error: str | None = None,
     ) -> int:
-        """记录单次 LLM 调用的全链路观测日志（输入、输出、Token、耗时与报错）。
+        """记录单次 LLM 调用的全链路观测日志（含 DeepSeek 前缀缓存命中与推理链统计）。
 
         Args:
-            trace_type: 业务调用类型（如 `trader_profiler`）。
+            trace_type: 业务调用类型（如 `trader_profiler`、`chat_react`）。
             prompt_version: 本次使用的 Prompt 模板版本号。
-            model: 模型名称。
+            model: 模型名称（`deepseek-chat` 或 `deepseek-reasoner`）。
             messages: 发送给模型的完整消息数组。
             response_text: 模型返回的原始文本，失败时为 `None`。
             prompt_tokens: 输入 Token 数。
             completion_tokens: 输出 Token 数。
             total_tokens: 总 Token 数。
+            cache_hit_tokens: 命中 DeepSeek KV-Cache 前缀缓存的 Token 数。
+            cache_miss_tokens: 未命中前缀缓存的输入 Token 数。
+            reasoning_chars: 推理模型思维链字符长度。
             latency_ms: 请求总耗时（毫秒）。
             error: 异常错误信息（成功时为 `None`）。
 
@@ -484,8 +532,9 @@ class SQLiteStore:
         INSERT INTO llm_traces (
             trace_type, prompt_version, model, messages_json,
             response_text, prompt_tokens, completion_tokens,
-            total_tokens, latency_ms, error, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            total_tokens, cache_hit_tokens, cache_miss_tokens,
+            reasoning_chars, latency_ms, error, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         with self._connect() as conn:
             cur = conn.execute(
@@ -499,6 +548,9 @@ class SQLiteStore:
                     prompt_tokens,
                     completion_tokens,
                     total_tokens,
+                    cache_hit_tokens,
+                    cache_miss_tokens,
+                    reasoning_chars,
                     latency_ms,
                     error,
                     int(time.time()),
@@ -548,6 +600,9 @@ class SQLiteStore:
         sql = """
         SELECT id, trace_type, prompt_version, model,
                prompt_tokens, completion_tokens, total_tokens,
+               COALESCE(cache_hit_tokens, 0) AS cache_hit_tokens,
+               COALESCE(cache_miss_tokens, 0) AS cache_miss_tokens,
+               COALESCE(reasoning_chars, 0) AS reasoning_chars,
                latency_ms, error, created_at
         FROM llm_traces
         ORDER BY id DESC
@@ -1361,6 +1416,13 @@ class SQLiteStore:
         with self._connect() as conn:
             conn.execute(sql, (category.strip(), mem_key.strip(), mem_value.strip(), source, now))
             row = conn.execute("SELECT * FROM user_memories WHERE mem_key = ?", (mem_key.strip(),)).fetchone()
+            if getattr(self, "_fts_enabled", False) and row:
+                ref_id = f"semantic:{row['id']}"
+                conn.execute("DELETE FROM memory_fts WHERE ref_id = ?", (ref_id,))
+                conn.execute(
+                    "INSERT INTO memory_fts (layer, ref_id, title, body) VALUES (?, ?, ?, ?)",
+                    ("semantic", ref_id, f"{category} {mem_key}", mem_value.strip()),
+                )
         return dict(row) if row else {"category": category, "mem_key": mem_key, "mem_value": mem_value}
 
     def list_user_memories(self, category: str | None = None) -> list[dict[str, Any]]:
@@ -1383,9 +1445,236 @@ class SQLiteStore:
         return [dict(r) for r in rows]
 
     def delete_user_memory(self, mem_id: int) -> None:
-        """按主键 ID 删除单条用户长期记忆。"""
+        """按主键 ID 删除单条用户语义记忆并同步清理 FTS5 索引。"""
         with self._connect() as conn:
             conn.execute("DELETE FROM user_memories WHERE id = ?", (mem_id,))
+            if getattr(self, "_fts_enabled", False):
+                conn.execute("DELETE FROM memory_fts WHERE ref_id = ?", (f"semantic:{mem_id}",))
+
+    # ---------- V3 三层认知记忆（情景记忆 / 程序规则 / FTS5 混合检索）与崩溃自愈 ----------
+
+    def add_episodic_memory(
+        self,
+        *,
+        title: str,
+        lesson: str,
+        address: str = "",
+        outcome_tag: str = "lesson",
+        metrics: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """写入一条情景记忆（Episodic Memory），记录真实踩坑或成功复盘教训供后续检索。
+
+        Args:
+            title: 情景简短标题（如 `streajjkti888 浮亏陷阱`）。
+            lesson: 结构化教训总结。
+            address: 关联钱包地址（可选）。
+            outcome_tag: 结果标签（如 `STOP`、`ADJUST_PARAMS`、`AVOID`、`ALPHA`）。
+            metrics: 关联量化指标快照。
+
+        Returns:
+            持久化后的情景记忆字典。
+        """
+        now = int(time.time())
+        sql = """
+        INSERT INTO episodic_memories (title, address, outcome_tag, lesson, metrics_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    title.strip(),
+                    address.lower().strip(),
+                    outcome_tag.strip(),
+                    lesson.strip(),
+                    json.dumps(metrics or {}, ensure_ascii=False),
+                    now,
+                ),
+            )
+            ep_id = int(cur.lastrowid)
+            if getattr(self, "_fts_enabled", False):
+                conn.execute(
+                    "INSERT INTO memory_fts (layer, ref_id, title, body) VALUES (?, ?, ?, ?)",
+                    ("episodic", f"episodic:{ep_id}", f"{title} {outcome_tag}", f"{address} {lesson}"),
+                )
+        return {
+            "id": ep_id,
+            "title": title.strip(),
+            "address": address.lower().strip(),
+            "outcome_tag": outcome_tag.strip(),
+            "lesson": lesson.strip(),
+            "metrics": metrics or {},
+            "created_at": now,
+        }
+
+    def list_episodic_memories(self, limit: int = 30) -> list[dict[str, Any]]:
+        """按时间倒序列出已沉淀的情景记忆案例列表。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM episodic_memories ORDER BY created_at DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "title": r["title"],
+                "address": r["address"],
+                "outcome_tag": r["outcome_tag"],
+                "lesson": r["lesson"],
+                "metrics": json.loads(r["metrics_json"] or "{}"),
+                "created_at": int(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def upsert_procedural_rule(
+        self,
+        *,
+        rule_key: str,
+        rule_text: str,
+        confidence: float = 0.85,
+        source: str = "reflection",
+    ) -> dict[str, Any]:
+        """写入或更新一条程序记忆规则（Procedural Memory，即沉淀的方法论启发式规则）。
+
+        Args:
+            rule_key: 规则唯一键名。
+            rule_text: 可执行的选人或风控方法论规则文本。
+            confidence: 规则置信度（0~1）。
+            source: 规则来源（`reflection` / `user`）。
+
+        Returns:
+            持久化后的程序规则字典。
+        """
+        now = int(time.time())
+        sql = """
+        INSERT INTO procedural_rules (rule_key, rule_text, confidence, source, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(rule_key) DO UPDATE SET
+            rule_text = excluded.rule_text,
+            confidence = excluded.confidence,
+            source = excluded.source,
+            updated_at = excluded.updated_at
+        """
+        with self._connect() as conn:
+            conn.execute(sql, (rule_key.strip(), rule_text.strip(), float(confidence), source, now))
+            row = conn.execute("SELECT * FROM procedural_rules WHERE rule_key = ?", (rule_key.strip(),)).fetchone()
+            if getattr(self, "_fts_enabled", False) and row:
+                ref_id = f"procedural:{row['id']}"
+                conn.execute("DELETE FROM memory_fts WHERE ref_id = ?", (ref_id,))
+                conn.execute(
+                    "INSERT INTO memory_fts (layer, ref_id, title, body) VALUES (?, ?, ?, ?)",
+                    ("procedural", ref_id, rule_key.strip(), rule_text.strip()),
+                )
+        return dict(row) if row else {"rule_key": rule_key, "rule_text": rule_text}
+
+    def list_procedural_rules(self, limit: int = 30) -> list[dict[str, Any]]:
+        """按置信度与更新时间列出所有程序记忆规则。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM procedural_rules ORDER BY confidence DESC, updated_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_memories_hybrid(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        """跨三层记忆（Semantic/Episodic/Procedural）执行 SQLite FTS5 BM25 + 关键词混合召回。
+
+        Args:
+            query: 用户当前提问文本或关键词。
+            limit: 最多召回的相关记忆条数。
+
+        Returns:
+            按相关度排序的记忆命中列表（每项含 `layer`、`title`、`body`、`score`）。
+        """
+        clean_q = (query or "").strip()
+        hits: list[dict[str, Any]] = []
+        seen_refs: set[str] = set()
+
+        # 1. 优先使用 SQLite FTS5 BM25 检索英文/数字/分词词元
+        if clean_q and getattr(self, "_fts_enabled", False):
+            tokens = [tok for tok in "".join(ch if ch.isalnum() else " " for ch in clean_q).split() if len(tok) >= 2]
+            if tokens:
+                fts_expr = " OR ".join(f'"{t}"' for t in tokens[:8])
+                try:
+                    with self._connect() as conn:
+                        rows = conn.execute(
+                            """
+                            SELECT layer, ref_id, title, body, bm25(memory_fts) AS rank_score
+                            FROM memory_fts
+                            WHERE memory_fts MATCH ?
+                            ORDER BY rank_score ASC
+                            LIMIT ?
+                            """,
+                            (fts_expr, limit),
+                        ).fetchall()
+                    for r in rows:
+                        seen_refs.add(r["ref_id"])
+                        hits.append(
+                            {
+                                "layer": r["layer"],
+                                "ref_id": r["ref_id"],
+                                "title": r["title"],
+                                "body": r["body"],
+                                "score": round(abs(float(r["rank_score"])), 3),
+                            }
+                        )
+                except sqlite3.OperationalError:
+                    pass
+
+        # 2. 中文子串/关键词打分补充（弥补默认 FTS5 unicode61 对中文不切词的短板）
+        q_lower = clean_q.lower()
+        q_bigrams = {q_lower[i : i + 2] for i in range(max(0, len(q_lower) - 1)) if q_lower[i : i + 2].strip()}
+
+        def _overlap_score(text: str) -> float:
+            """计算查询词与记忆文本的字符二元组重合得分。"""
+            if not q_bigrams:
+                return 0.1
+            tl = text.lower()
+            matched = sum(1 for bg in q_bigrams if bg in tl)
+            return matched / max(1, len(q_bigrams))
+
+        candidates: list[dict[str, Any]] = []
+        for m in self.list_user_memories():
+            ref = f"semantic:{m['id']}"
+            if ref in seen_refs:
+                continue
+            body = f"[{m['category']}] {m['mem_key']}: {m['mem_value']}"
+            candidates.append({"layer": "semantic", "ref_id": ref, "title": m["mem_key"], "body": body, "score": _overlap_score(body) + 0.15})
+        for e in self.list_episodic_memories(limit=30):
+            ref = f"episodic:{e['id']}"
+            if ref in seen_refs:
+                continue
+            body = f"[{e['outcome_tag']}] {e['title']} - {e['lesson']}"
+            candidates.append({"layer": "episodic", "ref_id": ref, "title": e["title"], "body": body, "score": _overlap_score(body)})
+        for p in self.list_procedural_rules(limit=20):
+            ref = f"procedural:{p['id']}"
+            if ref in seen_refs:
+                continue
+            body = f"{p['rule_key']}: {p['rule_text']}"
+            candidates.append({"layer": "procedural", "ref_id": ref, "title": p["rule_key"], "body": body, "score": _overlap_score(body) + 0.1})
+
+        candidates.sort(key=lambda x: x["score"], reverse=True)
+        for item in candidates:
+            if len(hits) >= limit:
+                break
+            if item["score"] > 0.05 or len(hits) < 3:
+                item["score"] = round(float(item["score"]), 3)
+                hits.append(item)
+        return hits[:limit]
+
+    def list_interrupted_tasks(self) -> list[dict[str, Any]]:
+        """查找服务异常退出或重启前仍停留在 `running` / `pending` 的未完结异步任务（供崩溃自愈）。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT task_id FROM research_tasks WHERE status IN ('running', 'pending') ORDER BY created_at ASC"
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            t = self.get_task(r["task_id"])
+            if t:
+                out.append(t)
+        return out
 
     def list_latest_reports_per_trader(self, limit: int = 100) -> list[dict[str, Any]]:
         """按地址去重返回每位已分析交易员的最新一份完整体检报告，供对话查库工具高速检索。

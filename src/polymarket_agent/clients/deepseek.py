@@ -7,7 +7,7 @@ import json
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
 
 from polymarket_agent.models import QuantMetrics
 from polymarket_agent.storage.sqlite_store import SQLiteStore
@@ -124,6 +124,8 @@ class DeepSeekClient:
                         "prompt_tokens": int(usage_raw.get("prompt_tokens", 0)),
                         "completion_tokens": int(usage_raw.get("completion_tokens", 0)),
                         "total_tokens": int(usage_raw.get("total_tokens", 0)),
+                        "cache_hit_tokens": int(usage_raw.get("prompt_cache_hit_tokens", 0)),
+                        "cache_miss_tokens": int(usage_raw.get("prompt_cache_miss_tokens", 0)),
                     }
                     latency_ms = int((time.monotonic() - start) * 1000)
                     if self.store:
@@ -136,6 +138,8 @@ class DeepSeekClient:
                             prompt_tokens=usage["prompt_tokens"],
                             completion_tokens=usage["completion_tokens"],
                             total_tokens=usage["total_tokens"],
+                            cache_hit_tokens=usage["cache_hit_tokens"],
+                            cache_miss_tokens=usage["cache_miss_tokens"],
                             latency_ms=latency_ms,
                         )
                     return content, usage
@@ -185,19 +189,20 @@ class DeepSeekClient:
         trace_type: str = "chat_react",
         prompt_version: str = "v1",
         temperature: float = 0.2,
+        model_override: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, int]]:
-        """调用 DeepSeek 原生 Function Calling 对话接口（支持多轮 `tool_calls` 与自然语言回复）。
+        """调用 DeepSeek 原生 Function Calling 对话接口（支持 `deepseek-reasoner` 与 KV-Cache 统计）。
 
         Args:
             messages: 完整多轮消息列表（含 `system`/`user`/`assistant`/`tool` 角色）。
             tools: OpenAI 兼容格式的工具声明列表；为空时不传递工具。
             trace_type: 写入 `llm_traces` 的调用类型标签。
             prompt_version: 模板版本号。
-            temperature: 采样温度。
+            temperature: 采样温度（`deepseek-reasoner` 模式下自动省略）。
+            model_override: 可选覆写本次路由的模型名称（如 `deepseek-reasoner`）。
 
         Returns:
-            `(assistant_message_dict, usage_dict)` 二元组；其中 `assistant_message_dict` 包含
-            `content` 以及可选的 `tool_calls` 数组。
+            `(assistant_message_dict, usage_dict)` 二元组。
 
         Raises:
             DeepSeekAPIError: API Key 无效或重试后仍调用失败时抛出。
@@ -205,12 +210,14 @@ class DeepSeekClient:
         if not self.api_key or self.api_key.startswith("sk-your-"):
             raise DeepSeekAPIError("未配置有效的 DEEPSEEK_API_KEY。")
 
+        target_model = model_override or self.model
         url = f"{self.base_url}/chat/completions"
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": target_model,
             "messages": messages,
-            "temperature": temperature,
         }
+        if "reasoner" not in target_model:
+            payload["temperature"] = temperature
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -226,7 +233,7 @@ class DeepSeekClient:
                 headers={
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {self.api_key}",
-                    "User-Agent": "polymarket-trader-agent/0.2",
+                    "User-Agent": "polymarket-trader-agent/0.3",
                 },
                 method="POST",
             )
@@ -235,22 +242,28 @@ class DeepSeekClient:
                     data = json.loads(resp.read().decode("utf-8"))
                     msg = data["choices"][0]["message"]
                     usage_raw = data.get("usage") or {}
+                    reasoning_text = str(msg.get("reasoning_content") or "")
                     usage = {
                         "prompt_tokens": int(usage_raw.get("prompt_tokens", 0)),
                         "completion_tokens": int(usage_raw.get("completion_tokens", 0)),
                         "total_tokens": int(usage_raw.get("total_tokens", 0)),
+                        "cache_hit_tokens": int(usage_raw.get("prompt_cache_hit_tokens", 0)),
+                        "cache_miss_tokens": int(usage_raw.get("prompt_cache_miss_tokens", 0)),
                     }
                     latency_ms = int((time.monotonic() - start) * 1000)
                     if self.store:
                         self.store.log_llm_trace(
                             trace_type=trace_type,
                             prompt_version=prompt_version,
-                            model=self.model,
+                            model=target_model,
                             messages=messages,
                             response_text=json.dumps(msg, ensure_ascii=False),
                             prompt_tokens=usage["prompt_tokens"],
                             completion_tokens=usage["completion_tokens"],
                             total_tokens=usage["total_tokens"],
+                            cache_hit_tokens=usage["cache_hit_tokens"],
+                            cache_miss_tokens=usage["cache_miss_tokens"],
+                            reasoning_chars=len(reasoning_text),
                             latency_ms=latency_ms,
                         )
                     return msg, usage
@@ -284,13 +297,172 @@ class DeepSeekClient:
             self.store.log_llm_trace(
                 trace_type=trace_type,
                 prompt_version=prompt_version,
-                model=self.model,
+                model=target_model,
                 messages=messages,
                 response_text=None,
                 latency_ms=latency_ms,
                 error=last_error,
             )
         raise DeepSeekAPIError(f"DeepSeek Tool Calling 调用失败: {last_error}")
+
+    def stream_chat_with_tools(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        trace_type: str = "chat_react_stream",
+        prompt_version: str = "v1",
+        temperature: float = 0.2,
+        model_override: str | None = None,
+    ) -> Iterator[tuple[str, Any]]:
+        """流式调用 DeepSeek（`stream=True`），实时吐出推理链与文本增量并自动重组 `tool_calls`。
+
+        Args:
+            messages: 完整多轮消息列表。
+            tools: 可选工具声明列表。
+            trace_type: 观测日志标签。
+            prompt_version: 模板版本号。
+            temperature: 采样温度。
+            model_override: 可选覆写路由模型（如 `deepseek-reasoner`）。
+
+        Yields:
+            `("reasoning_delta", str)`、`("token_delta", str)` 以及末尾的
+            `("message_done", {"message": dict, "usage": dict})`。
+        """
+        if not self.api_key or self.api_key.startswith("sk-your-"):
+            raise DeepSeekAPIError("未配置有效的 DEEPSEEK_API_KEY。")
+
+        target_model = model_override or self.model
+        url = f"{self.base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if "reasoner" not in target_model:
+            payload["temperature"] = temperature
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+                "Accept": "text/event-stream",
+                "User-Agent": "polymarket-trader-agent/0.3",
+            },
+            method="POST",
+        )
+
+        start = time.monotonic()
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "cache_hit_tokens": 0,
+            "cache_miss_tokens": 0,
+        }
+
+        try:
+            with urllib.request.urlopen(req, timeout=max(self.timeout, 90.0)) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line.removeprefix("data:").strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    if isinstance(chunk.get("usage"), dict):
+                        u = chunk["usage"]
+                        usage["prompt_tokens"] = int(u.get("prompt_tokens", usage["prompt_tokens"]))
+                        usage["completion_tokens"] = int(u.get("completion_tokens", usage["completion_tokens"]))
+                        usage["total_tokens"] = int(u.get("total_tokens", usage["total_tokens"]))
+                        usage["cache_hit_tokens"] = int(u.get("prompt_cache_hit_tokens", usage["cache_hit_tokens"]))
+                        usage["cache_miss_tokens"] = int(u.get("prompt_cache_miss_tokens", usage["cache_miss_tokens"]))
+
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+
+                    r_piece = delta.get("reasoning_content")
+                    if r_piece:
+                        reasoning_parts.append(str(r_piece))
+                        yield "reasoning_delta", str(r_piece)
+
+                    c_piece = delta.get("content")
+                    if c_piece:
+                        content_parts.append(str(c_piece))
+                        yield "token_delta", str(c_piece)
+
+                    for tc in delta.get("tool_calls") or []:
+                        idx = int(tc.get("index", 0))
+                        entry = tool_calls_acc.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        if tc.get("id"):
+                            entry["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += str(fn["name"])
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += str(fn["arguments"])
+        except (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
+            latency_ms = int((time.monotonic() - start) * 1000)
+            if self.store:
+                self.store.log_llm_trace(
+                    trace_type=trace_type,
+                    prompt_version=prompt_version,
+                    model=target_model,
+                    messages=messages,
+                    response_text=None,
+                    latency_ms=latency_ms,
+                    error=str(exc),
+                )
+            raise DeepSeekAPIError(f"DeepSeek 流式调用失败: {exc}") from exc
+
+        assembled_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(content_parts),
+        }
+        reasoning_full = "".join(reasoning_parts)
+        if reasoning_full:
+            assembled_msg["reasoning_content"] = reasoning_full
+        if tool_calls_acc:
+            assembled_msg["tool_calls"] = [tool_calls_acc[i] for i in sorted(tool_calls_acc)]
+
+        latency_ms = int((time.monotonic() - start) * 1000)
+        if self.store:
+            self.store.log_llm_trace(
+                trace_type=trace_type,
+                prompt_version=prompt_version,
+                model=target_model,
+                messages=messages,
+                response_text=json.dumps(assembled_msg, ensure_ascii=False),
+                prompt_tokens=usage["prompt_tokens"],
+                completion_tokens=usage["completion_tokens"],
+                total_tokens=usage["total_tokens"],
+                cache_hit_tokens=usage["cache_hit_tokens"],
+                cache_miss_tokens=usage["cache_miss_tokens"],
+                reasoning_chars=len(reasoning_full),
+                latency_ms=latency_ms,
+            )
+
+        yield "message_done", {"message": assembled_msg, "usage": usage}
 
 
 class MockDeepSeekClient:

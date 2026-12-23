@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from polymarket_agent.chat.skills import SkillRegistry
+from polymarket_agent.chat.subagent import IsolatedSubagentRunner
+from polymarket_agent.config import AppConfig
 from polymarket_agent.copy_trading.engine import CopyTradingEngine
+from polymarket_agent.demo_data import get_demo_cases
 from polymarket_agent.storage.sqlite_store import SQLiteStore
 
 # OpenAI / DeepSeek Function Calling 标准工具声明
@@ -113,21 +117,136 @@ CHAT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": "按需加载指定领域的 SKILL.md 专家流程指南（渐进式披露，仅在命中该领域时调用）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_name": {
+                        "type": "string",
+                        "description": "技能名称（如 quant_audit、esports_bot_copy、risk_review_guard）",
+                    }
+                },
+                "required": ["skill_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_memories",
+            "description": "跨三层认知记忆（语义偏好 / 情景复盘教训 / 程序方法论规则）执行 FTS5 混合检索。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "检索问题或关键词"},
+                    "limit": {"type": "integer", "description": "返回条数上限，默认 6"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_procedural_rule",
+            "description": "将复盘反思提炼出的通用跟单方法论或风控规则沉淀为程序记忆（Procedural Memory）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rule_key": {"type": "string", "description": "唯一规则标识"},
+                    "rule_text": {"type": "string", "description": "可执行的风控或选人方法论"},
+                    "confidence": {"type": "number", "description": "规则置信度 0~1，默认 0.85"},
+                },
+                "required": ["rule_key", "rule_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_research_subagent",
+            "description": "派发独立的上下文隔离研究子代理（Subagent）深挖多位交易员档案与历史教训，仅回传精炼简报防止污染主对话上下文。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_brief": {"type": "string", "description": "交给子代理的明确调研问题"},
+                    "focus_traders": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "重点深挖的交易员名称或钱包地址列表（最多 5 位）",
+                    },
+                },
+                "required": ["task_brief"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_copy_action",
+            "description": "生成一张待人工点击确认的模拟跟单操作卡片（Generative UI 确认卡），支持入池(enroll)、暂停(pause)、启动(start)、停止(stop)与调参(update_params)。不会静默修改数据库。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action_type": {
+                        "type": "string",
+                        "enum": ["enroll", "pause", "start", "stop", "update_params"],
+                        "description": "建议执行的模拟盘操作类型",
+                    },
+                    "target_trader": {
+                        "type": "string",
+                        "description": "目标交易员名称、钱包地址或模拟账户 ID（copy_...）",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "建议参数，如 allocation_usd、max_position_pct、max_delay_seconds、avoid_categories",
+                    },
+                    "reason": {"type": "string", "description": "面向用户的清晰变更理由"},
+                },
+                "required": ["action_type", "target_trader", "reason"],
+            },
+        },
+    },
 ]
 
 
 class ChatToolRegistry:
     """封装并安全执行 V2 对话 Agent 的全部本地查库与记忆写入工具。"""
 
-    def __init__(self, store: SQLiteStore, copy_engine: CopyTradingEngine) -> None:
-        """初始化工具注册表。
+    def __init__(
+        self,
+        store: SQLiteStore,
+        copy_engine: CopyTradingEngine,
+        *,
+        config: AppConfig | None = None,
+        skills: SkillRegistry | None = None,
+    ) -> None:
+        """初始化工具注册表，并可选装配 Skills 加载器与隔离研究子代理。
 
         Args:
             store: SQLite 持久化仓库。
             copy_engine: 智能模拟跟单引擎实例。
+            config: 可选全局应用配置（用于子代理调用 DeepSeek）。
+            skills: 可选 `SkillRegistry` 实例（用于 `load_skill` 按需披露）。
         """
         self.store = store
         self.copy_engine = copy_engine
+        self.config = config
+        self.skills = skills
+        self.subagent = (
+            IsolatedSubagentRunner(
+                config=config,
+                store=store,
+                copy_engine=copy_engine,
+                tool_executor=self,
+            )
+            if config is not None
+            else None
+        )
 
     def _build_address_name_map(self) -> dict[str, str]:
         """从历史批量任务 Checkpoint 与模拟跟单订阅中构建 `address -> display_name` 映射表。"""
@@ -146,6 +265,9 @@ class ChatToolRegistry:
                 name = str(card.get("display_name") or "")
                 if addr and name and addr not in mapping:
                     mapping[addr] = name
+        for addr, name in ((c.address.lower(), c.key) for c in get_demo_cases().values()):
+            if addr not in mapping:
+                mapping[addr] = name
         return mapping
 
     def _resolve_address(self, address_or_name: str) -> tuple[str | None, str]:
@@ -200,6 +322,36 @@ class ChatToolRegistry:
                 return {"memories": self.store.list_user_memories()}
             if tool_name == "save_user_memory":
                 return self._tool_save_user_memory(arguments)
+            if tool_name == "load_skill":
+                if not self.skills:
+                    return {"error": "SkillRegistry 未启用"}
+                return self.skills.load_skill(str(arguments.get("skill_name") or ""))
+            if tool_name == "search_memories":
+                q = str(arguments.get("query") or "")
+                lim = max(1, min(15, int(arguments.get("limit") or 6)))
+                return {"hits": self.store.search_memories_hybrid(q, limit=lim)}
+            if tool_name == "save_procedural_rule":
+                rk = str(arguments.get("rule_key") or "").strip()
+                rt = str(arguments.get("rule_text") or "").strip()
+                if not rk or not rt:
+                    return {"error": "rule_key 和 rule_text 不能为空"}
+                saved = self.store.upsert_procedural_rule(
+                    rule_key=rk,
+                    rule_text=rt,
+                    confidence=float(arguments.get("confidence") or 0.85),
+                    source="agent_reflection",
+                )
+                return {"saved": True, "rule": saved}
+            if tool_name == "delegate_research_subagent":
+                if not self.subagent:
+                    return {"error": "Subagent 执行器未配置"}
+                return self.subagent.run(
+                    task_brief=str(arguments.get("task_brief") or "对比核心候选人风险"),
+                    focus_traders=arguments.get("focus_traders") or [],
+                    use_deepseek=bool(self.config and self.config.deepseek_api_key),
+                )
+            if tool_name == "propose_copy_action":
+                return self._tool_propose_copy_action(arguments)
             return {"error": f"未知工具: {tool_name}"}
         except Exception as exc:
             return {"error": f"工具 {tool_name} 执行异常: {exc}"}
@@ -379,6 +531,34 @@ class ChatToolRegistry:
             source="agent",
         )
         return {"saved": True, "memory": saved}
+
+    def _tool_propose_copy_action(self, args: dict[str, Any]) -> dict[str, Any]:
+        """执行 `propose_copy_action`：构造带人工二次确认门禁的模拟盘操作提案（绝不静默落库）。"""
+        action_type = str(args.get("action_type") or "").lower().strip()
+        target = str(args.get("target_trader") or "").strip()
+        params = args.get("params") if isinstance(args.get("params"), dict) else {}
+        reason = str(args.get("reason") or "基于当前量化与复盘数据提出的风控操作建议").strip()
+
+        sub_match = None
+        for s in self.store.list_copy_subscriptions():
+            tl = target.lower()
+            if tl == s["sub_id"].lower() or tl in s["display_name"].lower() or tl in s["address"].lower():
+                sub_match = s
+                break
+
+        resolved_addr, display_name = self._resolve_address(target)
+        return {
+            "requires_human_confirmation": True,
+            "proposal": {
+                "action_type": action_type,
+                "target_trader": target,
+                "sub_id": sub_match["sub_id"] if sub_match else "",
+                "address": (sub_match["address"] if sub_match else resolved_addr) or "",
+                "display_name": (sub_match["display_name"] if sub_match else display_name) or target,
+                "params": params,
+                "reason": reason,
+            },
+        }
 
 
 def serialize_tool_result(result: dict[str, Any], max_chars: int = 6000) -> str:
