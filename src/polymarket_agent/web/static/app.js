@@ -1050,9 +1050,14 @@ async function loadSessionMessages(sessionId) {
             </details>`
           : "";
       const widgetsHtml = widgets.map((w, i) => renderGenUiWidgetHtml(w, i)).join("");
+      const h = meta.harness || null;
+      const harnessBadgeHtml = h
+        ? `<span class="badge ${h.grounded_ok ? "badge-pass" : "badge-warn"}">🛡️ Verifier ${h.grounded_ok ? "✓" : "重试" + h.verifier_retries}</span> ` +
+          `<span class="mono">费用 $${Number(h.estimated_cost_usd || 0).toFixed(5)} · Tape ${escapeHtml(h.run_id)}</span>`
+        : "";
       const footerHtml =
         m.role === "assistant" && meta.model
-          ? `<div class="mono" style="margin-top:6px;font-size:11px;">${escapeHtml(meta.model)} ${meta.route_reason ? `(${escapeHtml(meta.route_reason)})` : ""} · ${fmtTime(m.created_at)}</div>`
+          ? `<div class="mono" style="margin-top:6px;font-size:11px;">${escapeHtml(meta.model)} ${meta.route_reason ? `(${escapeHtml(meta.route_reason)})` : ""} · ${fmtTime(m.created_at)} ${harnessBadgeHtml ? "· " + harnessBadgeHtml : ""}</div>`
           : "";
       return `<div class="chat-bubble ${escapeHtml(m.role)}">${reasoningHtml}${traceHtml}${widgetsHtml}<div>${escapeHtml(m.content)}</div>${footerHtml}</div>`;
     })
@@ -1209,6 +1214,22 @@ async function sendChatPrompt(text) {
         wDiv.innerHTML = renderGenUiWidgetHtml(payload);
         widgetsEl.appendChild(wDiv);
         bindGenUiButtons(wDiv);
+      } else if (evName === "harness_guard") {
+        const div = document.createElement("div");
+        div.className = "tool-trace-box";
+        div.style.color = "#fbbf24";
+        div.textContent = `🛡️ Harness [${payload.type}]: ${payload.reason}`;
+        toolsEl.appendChild(div);
+      } else if (evName === "verifier_check") {
+        const div = document.createElement("div");
+        div.className = "tool-trace-box";
+        div.style.color = payload.passed ? "#34d399" : "#fbbf24";
+        div.textContent = payload.passed
+          ? `🛡️ RuntimeVerifier 零幻觉校验通过 (retries=${payload.retry})`
+          : `🛡️ RuntimeVerifier 检出问题：${(payload.issues || []).join("；")}`;
+        toolsEl.appendChild(div);
+      } else if (evName === "harness_summary") {
+        routeEl.textContent += ` · 费用 $${Number(payload.estimated_cost_usd || 0).toFixed(5)} · Tape ${payload.run_id}`;
       } else if (evName === "token_delta") {
         contentEl.textContent += payload.delta;
       } else if (evName === "error") {
@@ -1236,8 +1257,75 @@ async function sendChatPrompt(text) {
   }
 }
 
-/* ---------- 历史与观测日志 Tab ---------- */
+/* ---------- 历史与观测日志 Tab（含 Harness 黑匣子监控） ---------- */
+async function loadHarnessPanel() {
+  try {
+    const res = await apiFetch("/api/harness/runs?limit=20");
+    const s = res.stats || {};
+    $("harness-kpi-grid").innerHTML = `
+      <div class="kpi"><div class="kpi-label">黑匣子录屏总数 / 零幻觉率</div><div class="kpi-val">${s.total_runs || 0} 次 · ${fmtPct(s.grounded_pass_rate ?? 1)}</div></div>
+      <div class="kpi"><div class="kpi-label">累计估算费用 / 平均 Cache 命中</div><div class="kpi-val">$${Number(s.total_cost_usd || 0).toFixed(4)} · ${fmtPct(s.avg_cache_hit_rate || 0)}</div></div>
+      <div class="kpi"><div class="kpi-label">死循环拦截 / 权限网关拦截</div><div class="kpi-val">${s.total_doom_loops || 0} / ${s.total_permission_blocks || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">Verifier 自动纠偏 / 平均耗时</div><div class="kpi-val">${s.total_verifier_retries || 0} 次 · ${s.avg_elapsed_ms || 0}ms</div></div>
+    `;
+
+    const hBody = $("harness-runs-tbody");
+    hBody.innerHTML =
+      (res.runs || [])
+        .map(
+          (r) => `
+          <tr>
+            <td class="mono">${escapeHtml(r.run_id)}</td>
+            <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(r.user_message)}">${escapeHtml(r.user_message)}</td>
+            <td class="mono">${escapeHtml(r.model)}<br><span class="badge ${r.status === "ok" || r.status === "verifier_corrected" ? "badge-pass" : "badge-warn"}">${escapeHtml(r.status)}</span></td>
+            <td class="mono">${r.steps_used} 步 / ${r.tool_calls_count} 工具</td>
+            <td>${r.grounded_ok ? `<span class="badge badge-pass">零幻觉 ✓</span>` : `<span class="badge badge-reject">需核查</span>`} <span class="mono">纠偏 ${r.verifier_retries}</span></td>
+            <td class="mono">${r.doom_loop_triggers} / ${r.permission_blocks}</td>
+            <td class="mono">$${Number(r.estimated_cost_usd || 0).toFixed(5)}<br>${r.elapsed_ms}ms</td>
+            <td>
+              <div class="row-actions">
+                <button type="button" class="btn btn-secondary btn-replay-l0" data-rid="${escapeHtml(r.run_id)}">L0回放校验</button>
+                <button type="button" class="btn btn-secondary btn-view-tape" data-rid="${escapeHtml(r.run_id)}">黑匣子</button>
+              </div>
+            </td>
+          </tr>`
+        )
+        .join("") || `<tr><td colspan="8" class="hint">暂无黑匣子录屏记录。在「AI 对话助手」中提问一次即可自动录制 Trajectory Tape。</td></tr>`;
+
+    hBody.querySelectorAll(".btn-replay-l0").forEach((b) => {
+      b.addEventListener("click", async () => {
+        try {
+          const rep = await apiFetch(`/api/harness/runs/${encodeURIComponent(b.dataset.rid)}/replay`, {
+            method: "POST",
+            body: JSON.stringify({ tier: "L0_READ_ONLY" }),
+          });
+          alert(
+            `离线确定性回放完成（零 Token 消耗）\nRun: ${rep.run_id}\n策略: ${rep.replay_policy_tier}\n` +
+              `回放工具数: ${rep.replayed_tool_count}\n策略拦截数: ${rep.policy_violations.length}\n` +
+              `Verifier 零幻觉: ${rep.verifier_passed ? "PASS" : "FAIL"}\n` +
+              (rep.policy_violations.length ? `拦截详情：${rep.policy_violations.join("；")}` : "全部步骤符合 L0 只读合规策略。")
+          );
+        } catch (err) {
+          alert(`回放失败：${err.message}`);
+        }
+      });
+    });
+
+    hBody.querySelectorAll(".btn-view-tape").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const rec = await apiFetch(`/api/harness/runs/${encodeURIComponent(b.dataset.rid)}`);
+        $("modal-title").textContent = `Harness 黑匣子轨迹 · ${rec.run_id}`;
+        $("modal-body").innerHTML = `<pre style="white-space:pre-wrap;font-size:12px;background:#090e1a;padding:12px;border-radius:8px;">${escapeHtml(JSON.stringify(rec, null, 2))}</pre>`;
+        $("detail-modal").classList.remove("hidden");
+      });
+    });
+  } catch (err) {
+    console.error("Failed loading harness panel:", err);
+  }
+}
+
 async function loadHistoryPanel() {
+  loadHarnessPanel();
   try {
     const [tasksRes, reportsRes, tracesRes] = await Promise.all([
       apiFetch("/api/tasks?limit=25"),
@@ -1463,6 +1551,29 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   $("btn-refresh-history").addEventListener("click", loadHistoryPanel);
+  $("btn-refresh-harness").addEventListener("click", loadHarnessPanel);
+  $("btn-run-harness-bench").addEventListener("click", async () => {
+    const box = $("harness-bench-box");
+    box.classList.remove("hidden");
+    box.innerHTML = `<span class="hint">正在对全部黑匣子轨迹运行零 Token 多策略离线压测矩阵...</span>`;
+    try {
+      const bench = await apiFetch("/api/harness/benchmark", {
+        method: "POST",
+        body: JSON.stringify({ limit: 20 }),
+      });
+      const mx = bench.matrix || {};
+      box.innerHTML = `
+        <h4>📊 Harness 离线多策略基准压测结果（样本数：${bench.sample_count} 条黑匣子轨迹）</h4>
+        <div class="kpi-grid" style="margin-bottom:0;grid-template-columns:repeat(3,1fr);">
+          <div class="kpi"><div class="kpi-label">L2 标准策略通过率</div><div class="kpi-val pos">${fmtPct(mx.L2_STANDARD_POLICY?.pass_rate ?? 1)} (${mx.L2_STANDARD_POLICY?.passed || 0}/${mx.L2_STANDARD_POLICY?.total || 0})</div></div>
+          <div class="kpi"><div class="kpi-label">L0 严格只读沙箱合规率</div><div class="kpi-val">${fmtPct(mx.L0_STRICT_READONLY?.pass_rate ?? 1)} (${mx.L0_STRICT_READONLY?.passed || 0}/${mx.L0_STRICT_READONLY?.total || 0})</div></div>
+          <div class="kpi"><div class="kpi-label">Runtime 零幻觉率</div><div class="kpi-val pos">${fmtPct(mx.RUNTIME_GROUNDEDNESS?.pass_rate ?? 1)} (${mx.RUNTIME_GROUNDEDNESS?.passed || 0}/${mx.RUNTIME_GROUNDEDNESS?.total || 0})</div></div>
+        </div>
+      `;
+    } catch (err) {
+      box.innerHTML = `<span class="neg">压测失败：${escapeHtml(err.message)}</span>`;
+    }
+  });
   $("modal-close-btn").addEventListener("click", closeTraderModal);
   $("modal-close-backdrop").addEventListener("click", closeTraderModal);
 

@@ -244,6 +244,30 @@ CREATE TABLE IF NOT EXISTS procedural_rules (
     source TEXT NOT NULL DEFAULT 'reflection',
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS harness_runs (
+    run_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL DEFAULT '',
+    user_message TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ok',
+    steps_used INTEGER NOT NULL DEFAULT 0,
+    tool_calls_count INTEGER NOT NULL DEFAULT 0,
+    doom_loop_triggers INTEGER NOT NULL DEFAULT 0,
+    permission_blocks INTEGER NOT NULL DEFAULT 0,
+    verifier_retries INTEGER NOT NULL DEFAULT 0,
+    grounded_ok INTEGER NOT NULL DEFAULT 1,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    elapsed_ms INTEGER NOT NULL DEFAULT 0,
+    tape_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_harness_runs_created
+    ON harness_runs (created_at DESC);
 """
 
 
@@ -1675,6 +1699,113 @@ class SQLiteStore:
             if t:
                 out.append(t)
         return out
+
+    # ---------- Harness 黑匣子轨迹录屏与统计持久化 ----------
+
+    def save_harness_run(self, run_record: dict[str, Any]) -> None:
+        """保存一次完整的 Agent Harness 运行黑匣子轨迹（Trajectory Tape）至 SQLite。
+
+        Args:
+            run_record: 包含 `run_id`、状态、预算/费用、死循环/校验计数及完整 `tape` 的字典。
+        """
+        sql = """
+        INSERT OR REPLACE INTO harness_runs (
+            run_id, session_id, user_message, model, status,
+            steps_used, tool_calls_count, doom_loop_triggers,
+            permission_blocks, verifier_retries, grounded_ok,
+            prompt_tokens, completion_tokens, cache_hit_tokens,
+            estimated_cost_usd, elapsed_ms, tape_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            conn.execute(
+                sql,
+                (
+                    run_record["run_id"],
+                    run_record.get("session_id", ""),
+                    run_record.get("user_message", "")[:500],
+                    run_record.get("model", ""),
+                    run_record.get("status", "ok"),
+                    int(run_record.get("steps_used", 0)),
+                    int(run_record.get("tool_calls_count", 0)),
+                    int(run_record.get("doom_loop_triggers", 0)),
+                    int(run_record.get("permission_blocks", 0)),
+                    int(run_record.get("verifier_retries", 0)),
+                    1 if run_record.get("grounded_ok", True) else 0,
+                    int(run_record.get("prompt_tokens", 0)),
+                    int(run_record.get("completion_tokens", 0)),
+                    int(run_record.get("cache_hit_tokens", 0)),
+                    float(run_record.get("estimated_cost_usd", 0.0)),
+                    int(run_record.get("elapsed_ms", 0)),
+                    json.dumps(run_record.get("tape") or {}, ensure_ascii=False),
+                    int(run_record.get("created_at") or int(time.time())),
+                ),
+            )
+
+    def get_harness_run(self, run_id: str) -> dict[str, Any] | None:
+        """按 `run_id` 读取单条完整的 Harness 黑匣子录屏记录（含反序列化 `tape`）。"""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM harness_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["grounded_ok"] = bool(d["grounded_ok"])
+        d["tape"] = json.loads(d.pop("tape_json") or "{}")
+        return d
+
+    def list_harness_runs(self, limit: int = 30) -> list[dict[str, Any]]:
+        """按时间倒序列出最近的 Harness 黑匣子运行摘要（不含大体积 `tape_json`）。"""
+        sql = """
+        SELECT run_id, session_id, user_message, model, status,
+               steps_used, tool_calls_count, doom_loop_triggers,
+               permission_blocks, verifier_retries, grounded_ok,
+               prompt_tokens, completion_tokens, cache_hit_tokens,
+               estimated_cost_usd, elapsed_ms, created_at
+        FROM harness_runs
+        ORDER BY created_at DESC, rowid DESC
+        LIMIT ?
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (limit,)).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["grounded_ok"] = bool(d["grounded_ok"])
+            out.append(d)
+        return out
+
+    def get_harness_stats(self) -> dict[str, Any]:
+        """汇总全部历史 Harness 运行的总体费用、缓存命中率、零幻觉通过率与拦截统计。"""
+        sql = """
+        SELECT
+            COUNT(*) AS total_runs,
+            COALESCE(SUM(estimated_cost_usd), 0.0) AS total_cost_usd,
+            COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+            COALESCE(SUM(cache_hit_tokens), 0) AS total_cache_hit_tokens,
+            COALESCE(SUM(doom_loop_triggers), 0) AS total_doom_loops,
+            COALESCE(SUM(permission_blocks), 0) AS total_permission_blocks,
+            COALESCE(SUM(verifier_retries), 0) AS total_verifier_retries,
+            COALESCE(SUM(grounded_ok), 0) AS grounded_ok_runs,
+            COALESCE(AVG(elapsed_ms), 0) AS avg_elapsed_ms
+        FROM harness_runs
+        """
+        with self._connect() as conn:
+            row = conn.execute(sql).fetchone()
+        if not row:
+            return {"total_runs": 0}
+        total_runs = int(row["total_runs"])
+        total_pt = int(row["total_prompt_tokens"])
+        total_hit = int(row["total_cache_hit_tokens"])
+        return {
+            "total_runs": total_runs,
+            "total_cost_usd": round(float(row["total_cost_usd"]), 5),
+            "avg_cache_hit_rate": round(total_hit / total_pt, 4) if total_pt > 0 else 0.0,
+            "grounded_pass_rate": round(int(row["grounded_ok_runs"]) / total_runs, 4) if total_runs > 0 else 1.0,
+            "total_doom_loops": int(row["total_doom_loops"]),
+            "total_permission_blocks": int(row["total_permission_blocks"]),
+            "total_verifier_retries": int(row["total_verifier_retries"]),
+            "avg_elapsed_ms": int(row["avg_elapsed_ms"]),
+        }
 
     def list_latest_reports_per_trader(self, limit: int = 100) -> list[dict[str, Any]]:
         """按地址去重返回每位已分析交易员的最新一份完整体检报告，供对话查库工具高速检索。

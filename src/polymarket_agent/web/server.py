@@ -15,6 +15,7 @@ from polymarket_agent.config import AppConfig
 from polymarket_agent.copy_trading.engine import CopyTradingEngine
 from polymarket_agent.copy_trading.scheduler import CopyReviewScheduler
 from polymarket_agent.demo_data import get_demo_cases
+from polymarket_agent.harness.permissions import ToolRiskTier
 from polymarket_agent.storage.sqlite_store import SQLiteStore
 from polymarket_agent.tasks.manager import TaskManager
 from polymarket_agent.workflows.batch_workflow import BATCH_WORKFLOW_NODES
@@ -221,6 +222,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         {"key": c.key, "label": c.label, "address": c.address} for c in cases.values()
                     ],
                     "copy_scheduler": self.server.copy_scheduler.get_status(),
+                    "harness_stats": self.server.store.get_harness_stats(),
                     "stats": {
                         "tasks_count": len(self.server.store.list_tasks(limit=200)),
                         "reports_count": len(self.server.store.list_recent_reports(limit=200)),
@@ -325,6 +327,25 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     "skills": self.server.chat_agent.skills.list_index(),
                 }
             )
+            return
+
+        if path == "/api/harness/runs":
+            limit = int((qs.get("limit") or ["30"])[0])
+            self._send_json(
+                {
+                    "stats": self.server.store.get_harness_stats(),
+                    "runs": self.server.store.list_harness_runs(limit=limit),
+                }
+            )
+            return
+
+        if path.startswith("/api/harness/runs/"):
+            run_id = path.removeprefix("/api/harness/runs/").strip("/")
+            rec = self.server.store.get_harness_run(run_id)
+            if not rec:
+                self._send_json({"error": "Harness run not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(rec)
             return
 
         self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)
@@ -488,6 +509,31 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     return
                 self.server.store.delete_user_memory(mem_id)
                 self._send_json({"deleted": True, "id": mem_id}, status=HTTPStatus.OK)
+                return
+
+        if path == "/api/harness/benchmark":
+            limit = int(body.get("limit") or 20)
+            bench = self.server.chat_agent.recorder.run_benchmark(limit=limit)
+            self._send_json(bench, status=HTTPStatus.OK)
+            return
+
+        if path.startswith("/api/harness/runs/"):
+            rest = path.removeprefix("/api/harness/runs/").strip("/")
+            parts = rest.split("/")
+            if len(parts) == 2 and parts[1] == "replay":
+                run_id = parts[0]
+                tier_raw = str(body.get("tier") or "L0_READ_ONLY").upper()
+                tier_map = {
+                    "L0_READ_ONLY": ToolRiskTier.L0_READ_ONLY,
+                    "L1_MEMORY_WRITE": ToolRiskTier.L1_MEMORY_WRITE,
+                    "L2_ACTION_PROPOSAL": ToolRiskTier.L2_ACTION_PROPOSAL,
+                }
+                tier = tier_map.get(tier_raw, ToolRiskTier.L0_READ_ONLY)
+                try:
+                    rep = self.server.chat_agent.recorder.replay_run(run_id, max_allowed_tier=tier)
+                    self._send_json(rep, status=HTTPStatus.OK)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 return
 
         self._send_json({"error": f"Unknown endpoint: {path}"}, status=HTTPStatus.NOT_FOUND)

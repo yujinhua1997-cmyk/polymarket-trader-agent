@@ -19,6 +19,10 @@ from polymarket_agent.chat.tools import (
 from polymarket_agent.clients.deepseek import DeepSeekAPIError, DeepSeekClient
 from polymarket_agent.config import AppConfig
 from polymarket_agent.copy_trading.engine import CopyTradingEngine
+from polymarket_agent.harness.budget import BudgetAndLoopGuard, HarnessBudgetConfig
+from polymarket_agent.harness.permissions import PermissionGateway, ToolRiskTier
+from polymarket_agent.harness.recorder import FlightRecorder
+from polymarket_agent.harness.verifier import RuntimeVerifier
 from polymarket_agent.prompts.loader import load_prompt_template
 from polymarket_agent.storage.sqlite_store import SQLiteStore
 
@@ -36,8 +40,10 @@ class ResearchChatAgent:
         compact_msg_threshold: int = 14,
         compact_char_threshold: int = 12000,
         keep_recent_messages: int = 6,
+        budget_config: HarnessBudgetConfig | None = None,
+        max_allowed_tier: ToolRiskTier = ToolRiskTier.L2_ACTION_PROPOSAL,
     ) -> None:
-        """初始化 V3 多轮对话 Agent，装配 Skills、Hooks、ModelRouter 与上下文隔离 Subagent。
+        """初始化 V3 多轮对话 Agent，装配 Skills、Hooks、ModelRouter、Subagent 与完整 Harness 控制底座。
 
         Args:
             config: 全局应用配置。
@@ -47,6 +53,8 @@ class ResearchChatAgent:
             compact_msg_threshold: 触发上下文滚动摘要的消息条数阈值。
             compact_char_threshold: 触发上下文滚动摘要的总字符数阈值。
             keep_recent_messages: 压缩后保留在滑动窗口内的最近消息条数。
+            budget_config: 可选 Harness 预算与死循环熔断配置。
+            max_allowed_tier: 可选声明式工具权限上限，默认 `L2_ACTION_PROPOSAL`。
         """
         self.config = config
         self.store = store
@@ -54,13 +62,17 @@ class ResearchChatAgent:
         self.skills = SkillRegistry(config.prompts_dir.parent / "skills")
         self.hooks = HookManager()
         self.router = ModelRouter(fast_model=config.deepseek_model, reasoning_model="deepseek-reasoner")
+        self.budget_config = budget_config or HarnessBudgetConfig(max_steps=max(1, max_steps))
+        self.permissions = PermissionGateway(max_allowed_tier=max_allowed_tier)
+        self.verifier = RuntimeVerifier()
+        self.recorder = FlightRecorder(store=store)
         self.tools = ChatToolRegistry(
             store=store,
             copy_engine=copy_engine,
             config=config,
             skills=self.skills,
         )
-        self.max_steps = max(1, max_steps)
+        self.max_steps = self.budget_config.max_steps
         self.compact_msg_threshold = compact_msg_threshold
         self.compact_char_threshold = compact_char_threshold
         self.keep_recent_messages = keep_recent_messages
@@ -448,8 +460,17 @@ class ResearchChatAgent:
                 self.config.deepseek_api_key and not self.config.deepseek_api_key.startswith("sk-your-")
             )
             tool_traces: list[dict[str, Any]] = []
+            raw_tool_outputs: list[str] = []
             ui_widgets: list[dict[str, Any]] = []
             reasoning_chunks: list[str] = []
+            guard = BudgetAndLoopGuard(self.budget_config)
+            run_id = self.recorder.new_run_id()
+            harness_status = "ok"
+            permission_blocks = 0
+            verifier_retries = 0
+            grounded_ok = True
+            verifier_issues: list[str] = []
+
             total_usage = {
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
@@ -469,9 +490,16 @@ class ResearchChatAgent:
                 )
                 model_used = route.model
                 try:
-                    for step in range(self.max_steps):
+                    for step in range(self.max_steps + 1):
+                        budget_ok, halt_reason = guard.check_budget_before_step(step + 1)
+                        if not budget_ok:
+                            harness_status = "budget_halted"
+                            yield "harness_guard", {"type": "budget_halted", "reason": halt_reason}
+                            final_text = f"【Harness 预算保护熔断】{halt_reason}"
+                            yield "token_delta", {"delta": final_text}
+                            break
+
                         api_messages = self._build_api_messages(session, dynamic_context=dynamic_ctx)
-                        # 工具调用中间步骤可优先使用选定模型（deepseek-reasoner 现已支持 tools，若接口报错自动降级 deepseek-chat）
                         step_model = route.model
                         step_msg: dict[str, Any] = {}
                         step_usage: dict[str, int] = {}
@@ -519,6 +547,7 @@ class ResearchChatAgent:
 
                         for k in total_usage:
                             total_usage[k] += int(step_usage.get(k, 0))
+                        guard.record_llm_usage(model_used, step_usage)
 
                         raw_tool_calls = step_msg.get("tool_calls") or []
                         content = str(step_msg.get("content") or "").strip()
@@ -530,6 +559,7 @@ class ResearchChatAgent:
                                 content=content,
                                 tool_calls=raw_tool_calls,
                             )
+                            halted_by_loop = False
                             for tc in raw_tool_calls:
                                 tc_id = str(tc.get("id") or f"call_{uuid.uuid4().hex[:8]}")
                                 fn = tc.get("function") or {}
@@ -541,8 +571,46 @@ class ResearchChatAgent:
                                     parsed_args = {}
 
                                 yield "tool_start", {"step": step + 1, "tool": fn_name, "arguments": parsed_args}
-                                raw_res, safe_text, tr = self._run_tool_with_hooks(fn_name, parsed_args, step=step + 1)
+
+                                # 1) Harness 声明式权限分级校验
+                                perm_res = self.permissions.check(fn_name)
+                                if not perm_res.allowed:
+                                    permission_blocks += 1
+                                    blocked_obj = {"error": perm_res.reason, "blocked_by_permission": True}
+                                    safe_text = json.dumps(blocked_obj, ensure_ascii=False)
+                                    tr = {
+                                        "step": step + 1,
+                                        "tool": fn_name,
+                                        "arguments": parsed_args,
+                                        "latency_ms": 0,
+                                        "hook_tags": [f"perm_blocked:{perm_res.tier.name}"],
+                                        "blocked": True,
+                                        "result_preview": safe_text[:320],
+                                    }
+                                    raw_res = blocked_obj
+                                    yield "harness_guard", {"type": "permission_blocked", "reason": perm_res.reason}
+                                else:
+                                    # 2) Harness Doom-Loop 重复调用检测
+                                    loop_ok, loop_reason = guard.inspect_tool_call(fn_name, parsed_args)
+                                    if not loop_ok:
+                                        blocked_obj = {"error": loop_reason, "blocked_by_doom_loop": True}
+                                        safe_text = json.dumps(blocked_obj, ensure_ascii=False)
+                                        tr = {
+                                            "step": step + 1,
+                                            "tool": fn_name,
+                                            "arguments": parsed_args,
+                                            "latency_ms": 0,
+                                            "hook_tags": ["doom_loop_blocked"],
+                                            "blocked": True,
+                                            "result_preview": safe_text[:320],
+                                        }
+                                        raw_res = blocked_obj
+                                        yield "harness_guard", {"type": "doom_loop_nudge", "reason": loop_reason}
+                                    else:
+                                        raw_res, safe_text, tr = self._run_tool_with_hooks(fn_name, parsed_args, step=step + 1)
+
                                 tool_traces.append(tr)
+                                raw_tool_outputs.append(safe_text)
 
                                 self.store.append_chat_message(
                                     session_id=session_id,
@@ -553,34 +621,142 @@ class ResearchChatAgent:
                                 )
                                 yield "tool_end", tr
 
+                                had_err = bool(tr.get("blocked") or (isinstance(raw_res, dict) and raw_res.get("error")))
+                                cont_ok, err_halt = guard.record_tool_outcome(had_error=had_err)
+                                if not cont_ok:
+                                    harness_status = "doom_loop_halted"
+                                    halted_by_loop = True
+                                    yield "harness_guard", {"type": "doom_loop_halted", "reason": err_halt}
+                                    final_text = f"【Harness 死循环熔断】{err_halt}"
+                                    yield "token_delta", {"delta": final_text}
+                                    break
+
                                 widget = self._extract_ui_widget(fn_name, raw_res)
                                 if widget:
                                     ui_widgets.append(widget)
                                     yield "ui_widget", widget
+
+                            if halted_by_loop:
+                                break
                             continue
 
                         final_text = content or "已完成查询。"
+
+                        # 3) Harness RuntimeVerifier 零幻觉自检与自动重写闭环
+                        ver = self.verifier.verify(reply_text=final_text, tool_outputs=raw_tool_outputs)
+                        grounded_ok = ver.passed
+                        verifier_issues = list(ver.issues)
+                        yield "verifier_check", {
+                            "passed": ver.passed,
+                            "issues": ver.issues,
+                            "retry": verifier_retries,
+                        }
+                        if not ver.passed and verifier_retries < self.budget_config.max_verifier_retries:
+                            verifier_retries += 1
+                            harness_status = "verifier_corrected"
+                            yield "harness_guard", {
+                                "type": "verifier_retry",
+                                "reason": f"RuntimeVerifier 检出问题（{'；'.join(ver.issues)}），触发自动纠偏重写...",
+                            }
+                            retry_msgs = api_messages + [
+                                {"role": "assistant", "content": final_text},
+                                {"role": "user", "content": ver.critique_prompt},
+                            ]
+                            retry_msg, retry_usage = client.chat_with_tools(
+                                messages=retry_msgs,
+                                tools=None,
+                                trace_type="harness_verifier_retry",
+                                prompt_version="v2-cache-friendly",
+                                temperature=0.1,
+                                model_override=self.config.deepseek_model,
+                            )
+                            for k in total_usage:
+                                total_usage[k] += int(retry_usage.get(k, 0))
+                            guard.record_llm_usage(self.config.deepseek_model, retry_usage)
+                            corrected_text = str(retry_msg.get("content") or "").strip()
+                            if corrected_text:
+                                final_text = corrected_text
+                                ver2 = self.verifier.verify(reply_text=final_text, tool_outputs=raw_tool_outputs)
+                                grounded_ok = ver2.passed
+                                verifier_issues = list(ver2.issues)
+                                yield "verifier_check", {
+                                    "passed": ver2.passed,
+                                    "issues": ver2.issues,
+                                    "retry": verifier_retries,
+                                }
+                                yield "token_delta", {"delta": f"\n\n---\n【Harness 自动纠偏后结论】\n{final_text}"}
                         break
-                    else:
-                        final_text = "已达到单轮最大工具调用步数上限，请将问题拆细后继续追问。"
                 except DeepSeekAPIError as exc:
+                    harness_status = "error_fallback"
                     final_text, tool_traces, ui_widgets = self._offline_fallback_reply(clean_msg)
+                    raw_tool_outputs = [t.get("result_preview", "") for t in tool_traces]
                     final_text = f"（DeepSeek 暂不可用，已降级为本地查库模式：{exc}）\n\n{final_text}"
                     model_used = "offline-fallback"
                     for w in ui_widgets:
                         yield "ui_widget", w
                     yield "token_delta", {"delta": final_text}
             else:
+                guard.steps_used = 1
                 final_text, tool_traces, ui_widgets = self._offline_fallback_reply(clean_msg)
+                raw_tool_outputs = [t.get("result_preview", "") for t in tool_traces]
+                ver = self.verifier.verify(reply_text=final_text, tool_outputs=raw_tool_outputs)
+                grounded_ok = ver.passed
+                verifier_issues = list(ver.issues)
                 for tr in tool_traces:
                     yield "tool_end", tr
                 for w in ui_widgets:
                     yield "ui_widget", w
+                yield "verifier_check", {"passed": ver.passed, "issues": ver.issues, "retry": 0}
                 yield "token_delta", {"delta": final_text}
 
             prompt_tok = max(1, total_usage["prompt_tokens"])
             cache_hit_rate = round(total_usage["cache_hit_tokens"] / prompt_tok, 4) if total_usage["prompt_tokens"] > 0 else 0.0
             reasoning_text = "".join(reasoning_chunks)
+            elapsed_ms = guard.elapsed_ms()
+
+            # 4) Harness FlightRecorder 黑匣子录屏落库（SQLite + JSONL）
+            harness_meta = {
+                "run_id": run_id,
+                "status": harness_status,
+                "steps_used": guard.steps_used,
+                "doom_loop_triggers": guard.doom_loop_triggers,
+                "permission_blocks": permission_blocks,
+                "verifier_retries": verifier_retries,
+                "grounded_ok": grounded_ok,
+                "verifier_issues": verifier_issues,
+                "estimated_cost_usd": guard.estimated_cost_usd,
+                "elapsed_ms": elapsed_ms,
+            }
+            self.recorder.save_run(
+                {
+                    "run_id": run_id,
+                    "session_id": session_id,
+                    "user_message": clean_msg,
+                    "model": model_used,
+                    "status": harness_status,
+                    "steps_used": guard.steps_used,
+                    "tool_calls_count": len(tool_traces),
+                    "doom_loop_triggers": guard.doom_loop_triggers,
+                    "permission_blocks": permission_blocks,
+                    "verifier_retries": verifier_retries,
+                    "grounded_ok": grounded_ok,
+                    "prompt_tokens": total_usage["prompt_tokens"],
+                    "completion_tokens": total_usage["completion_tokens"],
+                    "cache_hit_tokens": total_usage["cache_hit_tokens"],
+                    "estimated_cost_usd": guard.estimated_cost_usd,
+                    "elapsed_ms": elapsed_ms,
+                    "tape": {
+                        "route": {"model": route.model, "mode": route.mode, "reason": route.reason},
+                        "recalled_memories": recalled_hits,
+                        "tool_traces": tool_traces,
+                        "ui_widgets": ui_widgets,
+                        "verifier_issues": verifier_issues,
+                        "final_reply": final_text,
+                    },
+                    "created_at": int(time.time()),
+                }
+            )
+            yield "harness_summary", harness_meta
 
             assistant_msg = self.store.append_chat_message(
                 session_id=session_id,
@@ -596,6 +772,7 @@ class ResearchChatAgent:
                     "token_usage": total_usage,
                     "cache_hit_rate": cache_hit_rate,
                     "compacted": did_compact,
+                    "harness": harness_meta,
                 },
             )
             latest_session = self.store.get_chat_session(session_id) or session
@@ -609,6 +786,7 @@ class ResearchChatAgent:
                 "token_usage": total_usage,
                 "cache_hit_rate": cache_hit_rate,
                 "compacted": did_compact,
+                "harness": harness_meta,
             }
 
     def send_message(

@@ -12,6 +12,7 @@ from polymarket_agent.clients.polymarket import PolymarketAPIError
 from polymarket_agent.config import AppConfig, CopyConstraints
 from polymarket_agent.demo_data import get_demo_cases
 from polymarket_agent.evals.trajectory_eval import run_trajectory_eval_suite
+from polymarket_agent.harness.recorder import FlightRecorder
 from polymarket_agent.mcp.server import PolymarketMCPServer
 from polymarket_agent.storage.sqlite_store import SQLiteStore
 from polymarket_agent.web.server import create_web_server
@@ -83,6 +84,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # 7. eval-trajectory (V3 agent trajectory & groundedness eval suite)
     sub.add_parser("eval-trajectory", help="运行 V3 轨迹级评测（工具选型、Hooks 拦截、Skills、Subagent、MCP、零幻觉）")
+
+    # 8. harness-bench (Harness Flight Recorder offline replay & benchmark)
+    p_hb = sub.add_parser("harness-bench", help="对已录制的 Harness 黑匣子轨迹执行多策略离线回放压测")
+    p_hb.add_argument("--limit", type=int, default=20, help="参与压测的轨迹条数上限（默认 20）")
 
     return parser
 
@@ -229,6 +234,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{tag}] {c.name:<36} | {c.detail}")
         print("\nTrajectory Eval result:", "ALL PASSED" if passed_all else "FAILED")
         return 0 if passed_all else 1
+
+    if args.command == "harness-bench":
+        store = SQLiteStore(config.db_path)
+        recorder = FlightRecorder(store=store)
+        bench = recorder.run_benchmark(limit=args.limit)
+        print(json.dumps(bench, ensure_ascii=False, indent=2))
+        return 0
 
     return 0
 

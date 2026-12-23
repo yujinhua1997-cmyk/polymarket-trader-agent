@@ -12,6 +12,11 @@
 6. **Subagent 上下文隔离**：[chat/subagent.py](src/polymarket_agent/chat/subagent.py) 在独立上下文中深挖多位交易员档案，仅回传精炼简报，不污染主会话。
 7. **Chat SSE 逐字流式 + Generative UI 交互操盘卡**：[web/static/app.js](src/polymarket_agent/web/static/app.js) 实时流式展示思考链、工具审计轨迹、评分/净值可视化柱图与带二次确认按钮的模拟盘操盘卡片。
 8. **Durable Execution 启动自愈 + Trajectory Eval 零幻觉评测**：服务重启自动从 SQLite Checkpoint 恢复中断任务；`eval-trajectory` 端到端检验工具路由、Hooks 拦截、Skills、Subagent、MCP 协议与数字零幻觉（Groundedness）。
+9. **Agent Harness 控制底座（`src/polymarket_agent/harness/`）**：
+   - **预算与死循环熔断**（`budget.py`）：单轮 Token/费用（含 KV-Cache 折算）/耗时红线 + Doom-Loop 重复调用/连续报错熔断器。
+   - **声明式权限分级网关**（`permissions.py`）：`L0_READ_ONLY` / `L1_MEMORY_WRITE` / `L2_ACTION_PROPOSAL` / `L3_STATE_MUTATION` 统一沙箱鉴权。
+   - **运行时零幻觉自检重写闭环**（`verifier.py`）：交付前校验数字依据与防密钥泄露，未通过时自动触发模型自我修正重试。
+   - **黑匣子轨迹录屏与离线压测**（`recorder.py`）：每轮自动录制 Trajectory Tape（SQLite + JSONL），支持零 Token 离线多策略回放与 `pm-agent harness-bench` 基准压测。
 
 ---
 

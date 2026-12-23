@@ -369,6 +369,38 @@
     <section id="tab-history" class="tab-panel">
       <div class="card">
         <div class="card-header">
+          <div>
+            <h2>🛡️ Agent Harness 运行时监控与黑匣子轨迹回放（Flight Recorder）</h2>
+            <p class="hint">实时统计预算费用、死循环/权限拦截、RuntimeVerifier 零幻觉自检纠偏，并支持零 Token 离线策略回放压测</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btn-run-harness-bench" type="button" class="btn btn-primary btn-sm">运行 Harness 离线压测矩阵</button>
+            <button id="btn-refresh-harness" type="button" class="btn btn-secondary">刷新黑匣子</button>
+          </div>
+        </div>
+        <div id="harness-kpi-grid" class="kpi-grid"></div>
+        <div id="harness-bench-box" class="section-block hidden" style="margin-bottom:14px;"></div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Run ID</th>
+                <th>问题摘要</th>
+                <th>模型 / 状态</th>
+                <th>步数 / 工具</th>
+                <th>零幻觉 / 纠偏</th>
+                <th>拦截 (循环/权限)</th>
+                <th>费用 (USD) / 耗时</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="harness-runs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
           <h2>异步任务历史记录</h2>
           <button id="btn-refresh-history" class="btn btn-secondary">刷新列表</button>
         </div>
@@ -515,6 +547,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=5"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>
