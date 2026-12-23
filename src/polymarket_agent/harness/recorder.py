@@ -105,7 +105,13 @@ class FlightRecorder:
                 }
             )
 
-        ver = verifier.verify(reply_text=final_reply, tool_outputs=tool_outputs)
+        saved_outputs = tape.get("tool_outputs")
+        verify_corpus = (
+            [str(x) for x in saved_outputs]
+            if isinstance(saved_outputs, list) and saved_outputs
+            else tool_outputs
+        )
+        ver = verifier.verify(reply_text=final_reply, tool_outputs=verify_corpus)
         return {
             "run_id": run_id,
             "replay_policy_tier": max_allowed_tier.name,

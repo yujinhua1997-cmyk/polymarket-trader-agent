@@ -749,6 +749,7 @@ class ResearchChatAgent:
                         "route": {"model": route.model, "mode": route.mode, "reason": route.reason},
                         "recalled_memories": recalled_hits,
                         "tool_traces": tool_traces,
+                        "tool_outputs": raw_tool_outputs,
                         "ui_widgets": ui_widgets,
                         "verifier_issues": verifier_issues,
                         "final_reply": final_text,
