@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 from dataclasses import asdict
 from typing import Any, Callable
@@ -12,6 +14,8 @@ from polymarket_agent.clients.polymarket import PolymarketAPIError, PolymarketCl
 from polymarket_agent.config import AppConfig, CopyConstraints
 from polymarket_agent.demo_data import get_demo_cases
 from polymarket_agent.prompts.loader import (
+    CATEGORY_TO_LEADERBOARD,
+    VALID_LEADERBOARD_CATEGORIES,
     load_prompt_template,
     parse_comparison_json,
     parse_intent_json,
@@ -37,49 +41,271 @@ class TaskCancelledError(RuntimeError):
     """当用户在后台任务运行期间主动触发取消信号时抛出的内部控制异常。"""
 
 
+_WALLET_RE = re.compile(r"0x[a-fA-F0-9]{40}")
+
+
+def _extract_addresses_from_text(text: str) -> list[str]:
+    """从自然语言目标文本中提取去重后的标准 0x 钱包地址列表。
+
+    Args:
+        text: 用户输入的自然语言文本。
+
+    Returns:
+        小写且保持原顺序去重后的钱包地址列表。
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for match in _WALLET_RE.findall(text or ""):
+        addr = match.lower()
+        if addr not in seen:
+            seen.add(addr)
+            out.append(addr)
+    return out
+
+
+def _compute_category_match(
+    category_breakdown: dict[str, Any],
+    preferred_categories: list[str],
+    source_board: str = "",
+) -> dict[str, Any]:
+    """评估交易员的历史板块分布是否命中用户自然语言指定的目标赛道。
+
+    Args:
+        category_breakdown: 量化引擎生成的交易员细分板块收益字典。
+        preferred_categories: 意图解析提取的目标板块列表（如 `['Esports', 'Sports']`）。
+        source_board: 若来自特定排行榜频道，记录其来源频道（如 `ESPORTS`）。
+
+    Returns:
+        包含 `matched`、`matched_categories`、`matched_markets`、`matched_pnl_usd` 的字典。
+    """
+    if not preferred_categories:
+        return {
+            "matched": True,
+            "matched_categories": [],
+            "matched_markets": 0,
+            "matched_pnl_usd": 0.0,
+            "source_board": source_board,
+        }
+
+    alias_map = {
+        "esports": {"esports", "esport", "gaming"},
+        "sports": {"sports", "sport"},
+        "politics": {"politics", "politic"},
+        "macro": {"macro", "economics", "economy", "finance"},
+        "economics": {"macro", "economics", "economy", "finance"},
+        "crypto": {"crypto"},
+        "tech": {"tech", "technology", "ai"},
+    }
+    target_tokens: set[str] = set()
+    for pref in preferred_categories:
+        low = str(pref).strip().lower()
+        target_tokens.add(low)
+        target_tokens.update(alias_map.get(low, set()))
+
+    matched_cats: list[str] = []
+    matched_markets = 0
+    matched_pnl = 0.0
+    for cat_name, stats in (category_breakdown or {}).items():
+        if str(cat_name).strip().lower() in target_tokens:
+            matched_cats.append(str(cat_name))
+            matched_markets += int(stats.get("markets", 0) or 0)
+            matched_pnl += float(stats.get("pnl_usd", 0.0) or 0.0)
+
+    board_hit = bool(
+        source_board
+        and source_board.upper() != "OVERALL"
+        and source_board.upper() in {CATEGORY_TO_LEADERBOARD.get(p.lower(), p.upper()) for p in preferred_categories}
+    )
+
+    return {
+        "matched": bool(matched_cats) or board_hit,
+        "matched_categories": matched_cats,
+        "matched_markets": matched_markets,
+        "matched_pnl_usd": round(matched_pnl, 2),
+        "source_board": source_board,
+    }
+
+
 def _deterministic_intent_parse(user_goal: str, defaults: dict[str, Any]) -> dict[str, Any]:
-    """无 LLM 时的规则兜底意图解析器，从自然语言关键词提取延迟与赛道偏好。
+    """无 LLM 时的规则兜底意图解析器，从自然语言提取数据源、人数、资金、延迟与多板块偏好。
 
     Args:
         user_goal: 用户输入的自然语言海选目标。
         defaults: 前端或接口传入的默认筛选参数。
 
     Returns:
-        结构化筛选参数字典。
+        结构化筛选参数与数据源调度字典。
     """
-    text = (user_goal or "").lower()
-    delay = int(defaults.get("sim_delay_seconds", 60))
-    min_hold = float(defaults.get("min_median_holding_hours", 2.0))
-    if "手动" in text or "manual" in text:
-        delay = max(delay, 60)
-        min_hold = max(min_hold, 4.0)
-    elif "自动" in text or "机器人" in text or "bot" in text:
-        delay = min(delay, 30)
+    raw_goal = user_goal or ""
+    text = raw_goal.lower()
 
+    # 1. 提取资金（如 2000 美元 / 2000u / $3000 / 1万美金）
+    capital = float(defaults.get("capital_usd", 5000.0))
+    m_wan = re.search(r"(\d+(?:\.\d+)?)\s*万\s*(?:美元|美金|usd|u)?", text)
+    m_cap = re.search(r"(?:\$\s*(\d+(?:\.\d+)?))|(?:(\d+(?:\.\d+)?)\s*(?:美元|美金|usd|usdc|u\b))", text)
+    if m_wan:
+        capital = max(100.0, min(10_000_000.0, float(m_wan.group(1)) * 10000.0))
+    elif m_cap:
+        val = float(m_cap.group(1) or m_cap.group(2))
+        capital = max(100.0, min(10_000_000.0, val))
+
+    # 2. 提取延迟（如 5秒 / 15s / 1分钟 / 2min）
+    delay = int(defaults.get("sim_delay_seconds", 60))
+    delay_explicit = False
+    m_sec = re.search(r"(\d+)\s*(?:秒|s\b|sec)", text)
+    m_min = re.search(r"(\d+)\s*(?:分钟|分\b|min)", text)
+    if m_sec:
+        delay = max(5, min(3600, int(m_sec.group(1))))
+        delay_explicit = True
+    elif m_min:
+        delay = max(5, min(3600, int(m_min.group(1)) * 60))
+        delay_explicit = True
+
+    # 3. 提取扫描人数上限（如 20名 / 20个 / 前15 / top 20）
+    candidate_limit = int(defaults.get("candidate_limit", 10))
+    m_cnt = re.search(r"(?:前|top\s*)(\d+)|(\d+)\s*(?:名|个|位|人)", text)
+    if m_cnt:
+        cnt = int(m_cnt.group(1) or m_cnt.group(2))
+        candidate_limit = max(1, min(60, cnt))
+
+    # 4. 提取目标板块与对应 Polymarket 排行榜频道
     preferred_cats: list[str] = list(defaults.get("preferred_categories") or [])
     if not preferred_cats:
-        if "政治" in text or "politic" in text:
-            preferred_cats.append("Politics")
-        if "宏观" in text or "macro" in text or "利率" in text:
-            preferred_cats.append("Macro")
-        if "加密" in text or "crypto" in text or "btc" in text:
-            preferred_cats.append("Crypto")
-        if "体育" in text or "sport" in text:
+        if any(k in text for k in ("电竞", "esport", "lol", "cs2", "dota", "王者", "游戏")):
+            preferred_cats.append("Esports")
+        if any(k in text for k in ("体育", "sport", "nba", "足球", "篮球", "网球", "nfl", "mlb")):
             preferred_cats.append("Sports")
+        if any(k in text for k in ("政治", "选举", "大选", "politic", "trump", "白宫")):
+            preferred_cats.append("Politics")
+        if any(k in text for k in ("宏观", "经济", "利率", "美联储", "macro", "econom", "fed", "金融")):
+            preferred_cats.append("Macro")
+        if any(k in text for k in ("加密", "币圈", "crypto", "btc", "eth", "sol")):
+            preferred_cats.append("Crypto")
+        if any(k in text for k in ("科技", "ai", "人工智能", "tech")):
+            preferred_cats.append("Tech")
 
-    lb_cat = str(defaults.get("leaderboard_category") or "OVERALL").upper()
-    if lb_cat == "OVERALL" and len(preferred_cats) == 1:
-        mapping = {"Politics": "POLITICS", "Crypto": "CRYPTO", "Sports": "SPORTS"}
-        lb_cat = mapping.get(preferred_cats[0], "OVERALL")
+    leaderboard_categories: list[str] = []
+    for cat in preferred_cats:
+        mapped = CATEGORY_TO_LEADERBOARD.get(cat.lower())
+        if mapped and mapped not in leaderboard_categories:
+            leaderboard_categories.append(mapped)
+    if not leaderboard_categories:
+        lb_default = str(defaults.get("leaderboard_category") or "OVERALL").upper()
+        leaderboard_categories = [lb_default if lb_default in VALID_LEADERBOARD_CATEGORIES else "OVERALL"]
+    lb_cat = leaderboard_categories[0]
+
+    # 5. 持仓门槛协同：极短延迟或电竞/体育短波段不强行卡死 4h
+    min_hold = float(defaults.get("min_median_holding_hours", 2.0))
+    is_fast_sector = any(c in ("Esports", "Sports") for c in preferred_cats)
+    if delay <= 15 or any(k in text for k in ("自动", "机器人", "bot", "极速")):
+        if not delay_explicit:
+            delay = min(delay, 15)
+        min_hold = min(min_hold, 0.5)
+    elif "手动" in text or "manual" in text:
+        if not delay_explicit:
+            delay = max(delay, 60)
+        min_hold = 1.0 if is_fast_sector else max(min_hold, 4.0)
+    elif is_fast_sector:
+        min_hold = min(min_hold, 1.0)
+
+    # 6. 提取近期活跃度（近 N 天必须有交易量 / 最低成交额）与近期收益为正约束
+    recent_active_days = int(defaults.get("recent_active_days", 0))
+    min_recent_volume_usd = float(defaults.get("min_recent_volume_usd", 0.0))
+    m_vol_days = re.search(
+        r"(?:近|最近|过去)\s*(\d+|一|两|半)\s*(天|日|周|星期|个月|月)[^，。；、,\n]{0,12}(?:交易量|成交量|成交|交易|活跃)",
+        text,
+    )
+    if m_vol_days:
+        raw_num, unit = m_vol_days.group(1), m_vol_days.group(2)
+        num_map = {"一": 1.0, "两": 2.0, "半": 0.5}
+        n_val = num_map[raw_num] if raw_num in num_map else float(raw_num)
+        if unit in ("周", "星期"):
+            recent_active_days = max(1, int(round(n_val * 7)))
+        elif unit in ("个月", "月"):
+            recent_active_days = max(1, int(round(n_val * 30)))
+        else:
+            recent_active_days = max(1, int(round(n_val)))
+        min_recent_volume_usd = max(min_recent_volume_usd, 1.0)
+        # 检查是否还附带了最低成交金额（如 近7天交易量大于1万 / 5000美元）
+        m_min_v = re.search(
+            r"(?:交易量|成交量)[^，。；、,\n]{0,8}(?:大于|超过|高于|>=|至少|不少于)\s*(\d+(?:\.\d+)?)\s*(万)?",
+            text,
+        )
+        if m_min_v:
+            v = float(m_min_v.group(1)) * (10000.0 if m_min_v.group(2) else 1.0)
+            min_recent_volume_usd = max(1.0, v)
+
+    recent_pnl_days = int(defaults.get("recent_pnl_days", 0))
+    require_positive_recent_pnl = bool(defaults.get("require_positive_recent_pnl", False))
+    m_pnl_days = re.search(
+        r"(?:近|最近|过去)\s*(\d+|一|两|三|半)\s*(天|日|周|星期|个月|月)[^，。；、,\n]{0,12}(?:收益为正|正收益|盈利|赚钱|收益>0|pnl\s*>\s*0|收益为正的)",
+        text,
+    )
+    if m_pnl_days:
+        raw_num, unit = m_pnl_days.group(1), m_pnl_days.group(2)
+        num_map = {"一": 1.0, "两": 2.0, "三": 3.0, "半": 0.5}
+        n_val = num_map[raw_num] if raw_num in num_map else float(raw_num)
+        if unit in ("周", "星期"):
+            recent_pnl_days = max(1, int(round(n_val * 7)))
+        elif unit in ("个月", "月"):
+            recent_pnl_days = max(1, int(round(n_val * 30)))
+        else:
+            recent_pnl_days = max(1, int(round(n_val)))
+        require_positive_recent_pnl = True
+
+    lb_period = str(defaults.get("leaderboard_time_period") or "MONTH").upper()
+    if recent_pnl_days > 0:
+        if recent_pnl_days <= 1:
+            lb_period = "DAY"
+        elif recent_pnl_days <= 10:
+            lb_period = "WEEK"
+        elif recent_pnl_days <= 45:
+            lb_period = "MONTH"
+        else:
+            lb_period = "ALL"
+
+    prefer_high_score = bool(defaults.get("prefer_high_score", False)) or any(
+        k in text for k in ("高分", "多一点", "越多越好", "优质")
+    )
+
+    # 7. 推断数据源
+    extracted_addrs = _extract_addresses_from_text(raw_goal)
+    if extracted_addrs:
+        source = "custom_addresses"
+    elif any(k in text for k in ("样例", "demo", "内置池", "测试池", "样例池")):
+        source = "demo_pool"
+    else:
+        source = str(defaults.get("inferred_source") or "leaderboard")
+
+    cats_label = " / ".join(preferred_cats) if preferred_cats else "全板块"
+    extra_rules: list[str] = []
+    if recent_active_days > 0:
+        vol_txt = f">=${min_recent_volume_usd:,.0f}" if min_recent_volume_usd > 1 else "有交易量"
+        extra_rules.append(f"近{recent_active_days}天{vol_txt}")
+    if require_positive_recent_pnl and recent_pnl_days > 0:
+        extra_rules.append(f"近{recent_pnl_days}天收益>0")
+    extra_suffix = f" | {' & '.join(extra_rules)}" if extra_rules else ""
 
     return {
-        "capital_usd": float(defaults.get("capital_usd", 5000.0)),
+        "source": source,
+        "candidate_limit": candidate_limit,
+        "capital_usd": round(capital, 2),
         "sim_delay_seconds": delay,
-        "min_median_holding_hours": min_hold,
+        "min_median_holding_hours": round(min_hold, 2),
         "min_market_liquidity_usd": float(defaults.get("min_market_liquidity_usd", 20000.0)),
         "preferred_categories": preferred_cats,
+        "leaderboard_categories": leaderboard_categories,
         "leaderboard_category": lb_cat,
-        "summary": f"资金 ${float(defaults.get('capital_usd', 5000.0)):,.0f} | 模拟延迟 {delay}s | 最小持仓 {min_hold}h",
+        "leaderboard_time_period": lb_period,
+        "recent_active_days": recent_active_days,
+        "min_recent_volume_usd": round(min_recent_volume_usd, 2),
+        "recent_pnl_days": recent_pnl_days,
+        "require_positive_recent_pnl": require_positive_recent_pnl,
+        "prefer_high_score": prefer_high_score,
+        "summary": (
+            f"数据源 {source} | 扫描 {candidate_limit} 人 | 资金 ${capital:,.0f} | "
+            f"延迟 {delay}s | 最小持仓 {min_hold}h | 赛道 {cats_label}{extra_suffix}"
+        ),
     }
 
 
@@ -160,6 +386,7 @@ def _build_compact_candidate_card(
     address: str,
     display_name: str,
     report_dict: dict[str, Any],
+    category_match: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """将完整报告压缩为前端候选表与组合对比所需的精简结构，防止 Checkpoint 体积膨胀。
 
@@ -167,14 +394,16 @@ def _build_compact_candidate_card(
         address: 交易员钱包地址。
         display_name: 展示名称或排行榜用户名。
         report_dict: `TraderResearchReport.to_dict()` 输出字典。
+        category_match: 交易员与用户自然语言目标板块的匹配度评估字典。
 
     Returns:
-        精简后的候选人摘要对象（保留完整 metrics、llm_profile 与代表性市场）。
+        精简后的候选人摘要对象（保留完整 metrics、llm_profile、板块匹配与代表性市场）。
     """
     return {
         "address": address.lower(),
         "display_name": display_name,
         "metrics": report_dict["metrics"],
+        "category_match": category_match or {"matched": True, "matched_categories": [], "matched_markets": 0, "matched_pnl_usd": 0.0},
         "top_winning_markets": report_dict.get("top_winning_markets", [])[:3],
         "top_losing_markets": report_dict.get("top_losing_markets", [])[:3],
         "open_positions": report_dict.get("open_positions", [])[:5],
@@ -235,7 +464,10 @@ class BatchScanWorkflow:
             self.config.deepseek_api_key and not self.config.deepseek_api_key.startswith("sk-your-")
         )
         user_goal = str(params.get("user_goal") or "").strip()
+        requested_source = str(params.get("source") or "auto").strip().lower()
         defaults = {
+            "inferred_source": "leaderboard" if requested_source == "auto" else requested_source,
+            "candidate_limit": int(params.get("candidate_limit", 10)),
             "capital_usd": float(params.get("capital_usd", 5000.0)),
             "sim_delay_seconds": int(params.get("sim_delay_seconds", 60)),
             "min_median_holding_hours": float(params.get("min_median_holding_hours", 2.0)),
@@ -243,6 +475,9 @@ class BatchScanWorkflow:
             "preferred_categories": params.get("preferred_categories") or [],
             "leaderboard_category": str(params.get("leaderboard_category") or "OVERALL"),
         }
+
+        rule_parsed = _deterministic_intent_parse(user_goal, defaults)
+        extracted_addrs = _extract_addresses_from_text(user_goal)
 
         if use_deepseek and user_goal:
             try:
@@ -261,28 +496,91 @@ class BatchScanWorkflow:
                     temperature=0.1,
                 )
                 parsed = parse_intent_json(raw_json, defaults)
-                self.emit_event(
-                    "node_info",
-                    "parse_intent",
-                    f"DeepSeek 意图解析完成：{parsed['summary']}（tokens={usage.get('total_tokens', 0)}）",
-                    {"parsed_constraints": parsed},
-                )
+                parse_mode_label = f"DeepSeek 意图解析完成（tokens={usage.get('total_tokens', 0)}）"
             except (DeepSeekAPIError, ValueError, json.JSONDecodeError) as exc:
-                parsed = _deterministic_intent_parse(user_goal, defaults)
-                self.emit_event(
-                    "node_warn",
-                    "parse_intent",
-                    f"DeepSeek 意图解析降级为规则模式（原因：{exc}）",
-                    {"parsed_constraints": parsed},
-                )
+                parsed = rule_parsed
+                parse_mode_label = f"DeepSeek 意图解析降级为规则模式（原因：{exc}）"
         else:
-            parsed = _deterministic_intent_parse(user_goal, defaults)
-            self.emit_event(
-                "node_info",
-                "parse_intent",
-                f"规则意图解析完成：{parsed['summary']}",
-                {"parsed_constraints": parsed},
+            parsed = rule_parsed
+            parse_mode_label = "规则意图解析完成"
+
+        # 若自然语言里直接粘贴了 0x 地址，保底保留提取结果
+        parsed["extracted_addresses"] = extracted_addrs
+
+        # 双重保险：若正则规则从原文明确抽出了近期活跃/近期正收益/高分偏好而 LLM 漏填，自动补齐
+        if int(parsed.get("recent_active_days") or 0) <= 0 and int(rule_parsed.get("recent_active_days") or 0) > 0:
+            parsed["recent_active_days"] = int(rule_parsed["recent_active_days"])
+            parsed["min_recent_volume_usd"] = max(
+                float(parsed.get("min_recent_volume_usd") or 0.0),
+                float(rule_parsed.get("min_recent_volume_usd") or 1.0),
             )
+        if not parsed.get("require_positive_recent_pnl") and rule_parsed.get("require_positive_recent_pnl"):
+            parsed["require_positive_recent_pnl"] = True
+            parsed["recent_pnl_days"] = int(rule_parsed.get("recent_pnl_days") or 30)
+        if not parsed.get("prefer_high_score") and rule_parsed.get("prefer_high_score"):
+            parsed["prefer_high_score"] = True
+
+        # 计算最终生效的数据源、扫描人数、周期与多板块榜单列表（自然语言意图真正驱动下游节点）
+        lock_constraints = bool(params.get("lock_constraints", False))
+        if requested_source == "auto":
+            if extracted_addrs:
+                effective_source = "custom_addresses"
+            else:
+                effective_source = str(parsed.get("source") or "leaderboard")
+        else:
+            effective_source = requested_source
+
+        if lock_constraints:
+            effective_limit = max(1, min(int(params.get("candidate_limit", 10)), 60))
+        else:
+            effective_limit = max(
+                1,
+                min(int(parsed.get("candidate_limit") or params.get("candidate_limit", 10)), 60),
+            )
+
+        effective_lb_cats: list[str] = list(parsed.get("leaderboard_categories") or [])
+        if not effective_lb_cats:
+            effective_lb_cats = [str(parsed.get("leaderboard_category") or "OVERALL").upper()]
+
+        effective_time_period = str(
+            params.get("time_period") or parsed.get("leaderboard_time_period") or "MONTH"
+        ).strip().upper()
+        if effective_time_period not in ("DAY", "WEEK", "MONTH", "ALL"):
+            effective_time_period = "MONTH"
+
+        # 电竞/体育极短延迟场景下，防止模型机械套用 4h 持仓门槛误杀短波段高手
+        if not lock_constraints and int(parsed["sim_delay_seconds"]) <= 15 and float(parsed["min_median_holding_hours"]) > 1.0:
+            parsed["min_median_holding_hours"] = 0.5
+
+        parsed["requested_source"] = requested_source
+        parsed["effective_source"] = effective_source
+        parsed["effective_limit"] = effective_limit
+        parsed["effective_leaderboard_categories"] = effective_lb_cats
+        parsed["effective_time_period"] = effective_time_period
+
+        recent_tags: list[str] = []
+        if int(parsed.get("recent_active_days") or 0) > 0:
+            min_v = float(parsed.get("min_recent_volume_usd") or 0.0)
+            recent_tags.append(
+                f"近{int(parsed['recent_active_days'])}天交易量>={'$'+f'{min_v:,.0f}' if min_v > 1 else '有成交'}"
+            )
+        if parsed.get("require_positive_recent_pnl") and int(parsed.get("recent_pnl_days") or 0) > 0:
+            recent_tags.append(f"近{int(parsed['recent_pnl_days'])}天收益>0")
+        if parsed.get("prefer_high_score"):
+            recent_tags.append("优先高分扩容")
+        recent_desc = f" | 附加硬约束={' & '.join(recent_tags)}" if recent_tags else ""
+
+        self.emit_event(
+            "node_info",
+            "parse_intent",
+            (
+                f"{parse_mode_label} -> 生效数据源={effective_source} | 扫描上限={effective_limit}人 | "
+                f"资金=${parsed['capital_usd']:,.0f} | 延迟={parsed['sim_delay_seconds']}s | "
+                f"持仓>={parsed['min_median_holding_hours']}h | 榜单={','.join(effective_lb_cats)}({effective_time_period}) | "
+                f"偏好板块={','.join(parsed.get('preferred_categories') or ['全板块'])}{recent_desc}"
+            ),
+            {"parsed_constraints": parsed},
+        )
 
         checkpoint["parsed_constraints"] = parsed
         checkpoint["completed_nodes"].append("parse_intent")
@@ -291,14 +589,26 @@ class BatchScanWorkflow:
         # --- Node 2: fetch_candidates ---
         self._check_cancel()
         self.store.update_task(task_id, current_node="fetch_candidates")
-        source = str(params.get("source") or "demo_pool")
-        limit = max(1, min(int(params.get("candidate_limit", 6)), 60))
-        self.emit_event("node_enter", "fetch_candidates", f"正在从数据源 [{source}] 拉取候选交易员池...", None)
+        source = effective_source
+        limit = effective_limit
+        self.emit_event(
+            "node_enter",
+            "fetch_candidates",
+            f"正在按意图从数据源 [{source}] 拉取最多 {limit} 位候选交易员...",
+            {"source": source, "limit": limit, "leaderboard_categories": effective_lb_cats},
+        )
 
         candidates_meta: list[dict[str, Any]] = []
         demo_cases = get_demo_cases()
 
         if source == "demo_pool":
+            if limit > len(demo_cases):
+                self.emit_event(
+                    "node_warn",
+                    "fetch_candidates",
+                    f"当前数据源被手动锁定为内置样例池（仅含 {len(demo_cases)} 位演示交易员），无法凑满 {limit} 人；如需抓取实时交易员请将数据来源设为「智能识别」或「Polymarket 实时排行榜」。",
+                    None,
+                )
             for idx, (key, case) in enumerate(list(demo_cases.items())[:limit], start=1):
                 candidates_meta.append(
                     {
@@ -306,39 +616,121 @@ class BatchScanWorkflow:
                         "address": case.address,
                         "display_name": f"{case.key} ({case.label.split('（')[0]})",
                         "demo_key": key,
+                        "source_board": "DEMO",
                     }
                 )
         elif source == "custom_addresses":
-            raw_addrs = params.get("addresses") or []
+            raw_addrs = list(params.get("addresses") or [])
+            for ext_addr in extracted_addrs:
+                if ext_addr not in [str(a).strip().lower() for a in raw_addrs]:
+                    raw_addrs.append(ext_addr)
             raw_labels = params.get("address_labels") or {}
             label_map = {str(k).strip().lower(): str(v).strip() for k, v in raw_labels.items()} if isinstance(raw_labels, dict) else {}
-            for idx, addr in enumerate(raw_addrs[:limit], start=1):
+            seen_custom: set[str] = set()
+            for idx, addr in enumerate(raw_addrs, start=1):
                 clean = str(addr).strip().lower()
-                if clean.startswith("0x") and len(clean) >= 10:
-                    label = label_map.get(clean) or f"Wallet #{idx} ({clean[:10]}...)"
-                    candidates_meta.append(
-                        {"rank": idx, "address": clean, "display_name": label}
-                    )
-        else:
-            # leaderboard live API
-            pm = PolymarketClient(timeout=self.config.http_timeout, store=self.store)
-            try:
-                lb_rows = pm.fetch_leaderboard(
-                    limit=limit,
-                    time_period=str(params.get("time_period") or "MONTH"),
-                    category=parsed.get("leaderboard_category", "OVERALL"),
-                )
-                for row in lb_rows:
+                if clean.startswith("0x") and len(clean) >= 10 and clean not in seen_custom:
+                    seen_custom.add(clean)
+                    label = label_map.get(clean) or f"Wallet #{len(candidates_meta) + 1} ({clean[:10]}...)"
                     candidates_meta.append(
                         {
-                            "rank": row["rank"],
-                            "address": row["address"],
-                            "display_name": f"#{row['rank']} {row['username']}",
-                            "leaderboard_pnl": row["leaderboard_pnl"],
+                            "rank": len(candidates_meta) + 1,
+                            "address": clean,
+                            "display_name": label,
+                            "source_board": "CUSTOM",
                         }
                     )
-            except PolymarketAPIError as exc:
-                raise RuntimeError(f"拉取 Polymarket 排行榜失败：{exc}") from exc
+                    if len(candidates_meta) >= limit:
+                        break
+        else:
+            # Polymarket 实时排行榜（支持多板块均衡轮询合并去重）
+            pm = PolymarketClient(timeout=self.config.http_timeout, store=self.store)
+            time_period = effective_time_period
+            boards_to_fetch = list(effective_lb_cats) or ["OVERALL"]
+            per_board_quota = max(3, min(50, int(math.ceil(limit / max(1, len(boards_to_fetch)))) + 4))
+
+            board_buckets: list[tuple[str, list[dict[str, Any]]]] = []
+            board_errors: list[str] = []
+            for board in boards_to_fetch:
+                self._check_cancel()
+                try:
+                    rows = pm.fetch_leaderboard(
+                        limit=per_board_quota,
+                        time_period=time_period,
+                        category=board,
+                    )
+                    board_buckets.append((board, rows))
+                    self.emit_event(
+                        "node_info",
+                        "fetch_candidates",
+                        f"排行榜 [{board}] 拉取成功：{len(rows)} 位候选交易员（周期 {time_period}）",
+                        {"board": board, "fetched": len(rows)},
+                    )
+                except PolymarketAPIError as exc:
+                    board_errors.append(f"{board}: {exc}")
+                    self.emit_event(
+                        "node_warn",
+                        "fetch_candidates",
+                        f"排行榜 [{board}] 拉取失败，已跳过该分榜：{exc}",
+                        None,
+                    )
+
+            # 按分榜轮询交错合并去重，确保多板块需求（如电竞+体育）均衡覆盖
+            seen_addrs: set[str] = set()
+            max_len = max((len(rows) for _, rows in board_buckets), default=0)
+            for pos in range(max_len):
+                for board, rows in board_buckets:
+                    if pos >= len(rows):
+                        continue
+                    row = rows[pos]
+                    addr = row["address"]
+                    if addr in seen_addrs:
+                        continue
+                    seen_addrs.add(addr)
+                    board_tag = f"[{board}] " if len(boards_to_fetch) > 1 or board != "OVERALL" else ""
+                    candidates_meta.append(
+                        {
+                            "rank": len(candidates_meta) + 1,
+                            "address": addr,
+                            "display_name": f"{board_tag}#{row['rank']} {row['username']}",
+                            "leaderboard_pnl": row["leaderboard_pnl"],
+                            "source_board": board,
+                        }
+                    )
+                    if len(candidates_meta) >= limit:
+                        break
+                if len(candidates_meta) >= limit:
+                    break
+
+            # 若分榜去重后人数不足目标数，且未拉过 OVERALL，则用 OVERALL 兜底补齐
+            if len(candidates_meta) < limit and "OVERALL" not in boards_to_fetch:
+                try:
+                    fallback_rows = pm.fetch_leaderboard(
+                        limit=min(50, limit + 10),
+                        time_period=time_period,
+                        category="OVERALL",
+                    )
+                    for row in fallback_rows:
+                        addr = row["address"]
+                        if addr in seen_addrs:
+                            continue
+                        seen_addrs.add(addr)
+                        candidates_meta.append(
+                            {
+                                "rank": len(candidates_meta) + 1,
+                                "address": addr,
+                                "display_name": f"[OVERALL] #{row['rank']} {row['username']}",
+                                "leaderboard_pnl": row["leaderboard_pnl"],
+                                "source_board": "OVERALL",
+                            }
+                        )
+                        if len(candidates_meta) >= limit:
+                            break
+                except PolymarketAPIError as exc:
+                    board_errors.append(f"OVERALL: {exc}")
+
+            if not candidates_meta and board_errors:
+                raise RuntimeError(f"拉取 Polymarket 排行榜失败：{'; '.join(board_errors)}")
 
         if not candidates_meta:
             raise RuntimeError("未获取到任何候选钱包地址，请检查数据源或输入的钱包地址格式。")
@@ -364,26 +756,49 @@ class BatchScanWorkflow:
         self.emit_event("node_enter", "analyze_batch", "开始逐个执行量化指标计算、延迟模拟与风控拦截...", None)
 
         constraints = CopyConstraints(
-            capital_usd=float(parsed["capital_usd"]),
-            sim_delay_seconds=int(params.get("sim_delay_seconds") if params.get("lock_constraints") else parsed["sim_delay_seconds"]),
+            capital_usd=float(params.get("capital_usd") if lock_constraints else parsed["capital_usd"]),
+            sim_delay_seconds=int(params.get("sim_delay_seconds") if lock_constraints else parsed["sim_delay_seconds"]),
             min_median_holding_hours=float(
                 params.get("min_median_holding_hours")
-                if params.get("lock_constraints")
+                if lock_constraints
                 else parsed["min_median_holding_hours"]
             ),
             min_market_liquidity_usd=float(
                 params.get("min_market_liquidity_usd")
-                if params.get("lock_constraints")
+                if lock_constraints
                 else parsed["min_market_liquidity_usd"]
             ),
-            max_trades_per_day=float(params.get("max_trades_per_day", 40.0)),
+            max_trades_per_day=float(params.get("max_trades_per_day", 80.0 if int(parsed["sim_delay_seconds"]) <= 15 else 40.0)),
+            recent_active_days=int(
+                params.get("recent_active_days")
+                if lock_constraints and "recent_active_days" in params
+                else parsed.get("recent_active_days", 0)
+            ),
+            min_recent_volume_usd=float(
+                params.get("min_recent_volume_usd")
+                if lock_constraints and "min_recent_volume_usd" in params
+                else parsed.get("min_recent_volume_usd", 0.0)
+            ),
+            recent_pnl_days=int(
+                params.get("recent_pnl_days")
+                if lock_constraints and "recent_pnl_days" in params
+                else parsed.get("recent_pnl_days", 0)
+            ),
+            require_positive_recent_pnl=bool(
+                params.get("require_positive_recent_pnl")
+                if lock_constraints and "require_positive_recent_pnl" in params
+                else parsed.get("require_positive_recent_pnl", False)
+            ),
         )
 
         candidate_cards: list[dict[str, Any]] = []
         passed_count = 0
         total = len(candidates_meta)
-        llm_profile_budget = int(params.get("max_llm_profiles", 5))
+        prefer_high_score = bool(parsed.get("prefer_high_score", False))
+        default_llm_budget = min(max(8 if prefer_high_score else 5, total), 16 if prefer_high_score else 10)
+        llm_profile_budget = int(params.get("max_llm_profiles") or default_llm_budget)
         llm_profile_used = 0
+        preferred_categories: list[str] = list(parsed.get("preferred_categories") or [])
 
         for idx, meta in enumerate(candidates_meta, start=1):
             self._check_cancel()
@@ -419,8 +834,9 @@ class BatchScanWorkflow:
                     if should_call_live_llm:
                         llm_profile_used += 1
                 else:
-                    # 在线真实地址：批量模式默认每个钱包拉取最近 400 笔成交，兼顾样本充分性与稳定性
-                    batch_max_trades = int(params.get("max_trades_per_wallet") or min(self.config.max_trades_per_wallet, 400))
+                    # 在线真实地址：根据人数动态控制单钱包拉取上限，兼顾样本充分性与批处理速度
+                    default_cap = 300 if total >= 12 else 400
+                    batch_max_trades = int(params.get("max_trades_per_wallet") or min(self.config.max_trades_per_wallet, default_cap))
                     batch_cfg = AppConfig(
                         deepseek_api_key=self.config.deepseek_api_key,
                         deepseek_base_url=self.config.deepseek_base_url,
@@ -474,20 +890,31 @@ class BatchScanWorkflow:
                         self.store.save_report(report)
                         llm_profile_used += 1
 
+                cat_match = _compute_category_match(
+                    report.metrics.category_breakdown,
+                    preferred_categories,
+                    source_board=str(meta.get("source_board") or ""),
+                )
                 card = _build_compact_candidate_card(
                     address=addr,
                     display_name=name,
                     report_dict=report.to_dict(),
+                    category_match=cat_match,
                 )
                 candidate_cards.append(card)
                 fv = report.metrics.filter_verdict
                 if fv.passed:
                     passed_count += 1
                 status_word = "通过风控" if fv.passed else f"拦截({fv.tag})"
+                match_word = (
+                    f" | 命中板块:{','.join(cat_match['matched_categories']) or cat_match.get('source_board') or '是'}"
+                    if preferred_categories and cat_match["matched"]
+                    else (" | 非目标板块" if preferred_categories else "")
+                )
                 self.emit_event(
                     "candidate_done",
                     "analyze_batch",
-                    f"[{idx}/{total}] {name} -> {status_word} | 可跟单分 {report.metrics.copyability_score:.1f} | 延迟收益 ${report.metrics.delayed_total_pnl_usd:,.2f}",
+                    f"[{idx}/{total}] {name} -> {status_word}{match_word} | 可跟单分 {report.metrics.copyability_score:.1f} | 延迟收益 ${report.metrics.delayed_total_pnl_usd:,.2f}",
                     {"current": idx, "total": total, "card": card},
                 )
             except TaskCancelledError:
@@ -509,17 +936,19 @@ class BatchScanWorkflow:
                 checkpoint=checkpoint,
             )
 
-        # 按“是否通过风控优先 + 可跟单分降序”排序
+        # 按“通过风控优先 + 命中目标板块优先 + 可跟单分降序”排序
         candidate_cards.sort(
             key=lambda c: (
                 1 if c["metrics"]["filter_verdict"]["passed"] else 0,
+                1 if (preferred_categories and (c.get("category_match") or {}).get("matched")) else 0,
                 float(c["metrics"]["copyability_score"]),
             ),
             reverse=True,
         )
+        rec_cap = 8 if prefer_high_score else 3
         recommended_addrs = [
             c["address"] for c in candidate_cards if c["metrics"]["filter_verdict"]["passed"]
-        ][:3]
+        ][:rec_cap]
 
         checkpoint["candidate_cards"] = candidate_cards
         checkpoint["recommended_addresses"] = recommended_addrs

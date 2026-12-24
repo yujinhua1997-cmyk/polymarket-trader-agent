@@ -42,21 +42,23 @@
         <form id="batch-form" class="form-grid">
           <div class="field field-full">
             <label for="user-goal">自然语言海选目标（意图解析节点）</label>
-            <textarea id="user-goal" rows="2" placeholder="例如：帮我找适合 5000 美元、手动 1 分钟延迟跟单、专注宏观和政治的高胜率稳健交易员">帮我找适合 5000 美元、手动 60 秒延迟跟单、专注宏观和政治板块的稳健波段交易员</textarea>
+            <textarea id="user-goal" rows="2" placeholder="例如：帮我找适合 2000 美元、手动 5 秒延迟跟单、专注电竞和体育板块的顶级交易员 20 名（也可直接粘贴 0x 地址）">帮我找适合 5000 美元、手动 60 秒延迟跟单、专注宏观和政治板块的稳健波段交易员 10 名</textarea>
+            <span class="hint">意图解析节点会自动提取文中的人数、资金、延迟、板块、数据源或 0x 地址，并优先覆盖下方默认值。</span>
           </div>
 
           <div class="field">
             <label for="batch-source">候选交易员数据源</label>
             <select id="batch-source">
-              <option value="demo_pool" selected>内置 6 类典型样例池（零网络延迟，立刻体验完整链路）</option>
-              <option value="leaderboard">Polymarket 实时排行榜（在线抓取 Data/Gamma/CLOB）</option>
-              <option value="custom_addresses">自定义钱包地址列表（每行一个 0x...）</option>
+              <option value="auto" selected>智能识别（按自然语言自动决定，默认查 Polymarket 实时排行榜）</option>
+              <option value="leaderboard">强制：Polymarket 实时排行榜（在线抓取 Data/Gamma/CLOB）</option>
+              <option value="custom_addresses">强制：自定义钱包地址列表（每行一个 0x...）</option>
+              <option value="demo_pool">强制：内置 6 类典型样例池（零网络延迟体验）</option>
             </select>
           </div>
 
           <div class="field">
-            <label for="batch-limit">扫描人数上限</label>
-            <input id="batch-limit" type="number" min="1" max="60" value="6" />
+            <label for="batch-limit">默认扫描人数上限（自然语言可覆盖）</label>
+            <input id="batch-limit" type="number" min="1" max="60" value="10" />
           </div>
 
           <div class="field">
@@ -503,31 +505,31 @@
           </div>
           <div class="field">
             <label for="cm-allocation">分配模拟资金 (USD)</label>
-            <input id="cm-allocation" type="number" min="50" step="50" value="1000" required />
+            <input id="cm-allocation" type="number" min="50" step="any" value="1000" required />
           </div>
           <div class="field">
             <label for="cm-max-pos">单市场仓位上限 (%)</label>
-            <input id="cm-max-pos" type="number" min="1" max="25" step="0.5" value="5" required />
+            <input id="cm-max-pos" type="number" min="1" max="25" step="any" value="5" required />
           </div>
           <div class="field">
             <label for="cm-delay">最大允许延迟 (秒)</label>
-            <input id="cm-delay" type="number" min="10" max="600" value="60" required />
+            <input id="cm-delay" type="number" min="5" max="3600" step="1" value="60" required />
           </div>
           <div class="field">
             <label for="cm-slippage">最大容忍滑点 (价格点数, 如 0.025)</label>
-            <input id="cm-slippage" type="number" min="0.005" max="0.08" step="0.005" value="0.025" required />
+            <input id="cm-slippage" type="number" min="0.005" max="0.10" step="any" value="0.025" required />
           </div>
           <div class="field">
             <label for="cm-sl">单笔止损比例 (如 0.30 = 30%)</label>
-            <input id="cm-sl" type="number" min="0.10" max="0.60" step="0.05" value="0.30" required />
+            <input id="cm-sl" type="number" min="0.05" max="0.80" step="any" value="0.30" required />
           </div>
           <div class="field">
             <label for="cm-dd">组合最大回撤熔断线 (如 0.15 = 15%)</label>
-            <input id="cm-dd" type="number" min="0.05" max="0.40" step="0.01" value="0.15" required />
+            <input id="cm-dd" type="number" min="0.05" max="0.50" step="any" value="0.15" required />
           </div>
           <div class="field">
             <label for="cm-interval">AI 自动复盘周期 (小时)</label>
-            <input id="cm-interval" type="number" min="0.5" max="168" step="0.5" value="4" required />
+            <input id="cm-interval" type="number" min="0.5" max="168" step="any" value="4" required />
           </div>
           <div class="field">
             <label for="cm-avoid">避开板块 (逗号分隔，如 Crypto,Sports)</label>
@@ -547,6 +549,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

@@ -148,6 +148,11 @@ def analyze_trader(
             category_breakdown={},
             copyability_score=0.0,
             filter_verdict=empty_verdict,
+            recent_volume_days=cfg.recent_active_days if cfg.recent_active_days > 0 else 7,
+            recent_volume_usd=0.0,
+            recent_trades_count=0,
+            recent_pnl_days=cfg.recent_pnl_days if cfg.recent_pnl_days > 0 else 30,
+            recent_pnl_usd=0.0,
         )
         return empty_metrics, []
 
@@ -353,9 +358,41 @@ def analyze_trader(
             "roi": round(cat_pnl / cat_vol, 4) if cat_vol > 0 else 0.0,
         }
 
+    # Recent activity volume & recent PnL window calculations
+    vol_window_days = cfg.recent_active_days if cfg.recent_active_days > 0 else 7
+    vol_cutoff_ts = now_ts - vol_window_days * 86400
+    recent_vol_trades = [t for t in trades if t.timestamp >= vol_cutoff_ts]
+    recent_trades_count = len(recent_vol_trades)
+    recent_volume_usd = sum(t.usdc_value for t in recent_vol_trades)
+
+    pnl_window_days = cfg.recent_pnl_days if cfg.recent_pnl_days > 0 else 30
+    pnl_cutoff_ts = now_ts - pnl_window_days * 86400
+    recent_pnl_usd = sum(m.net_pnl_usd for m in market_summaries if m.last_trade_ts >= pnl_cutoff_ts)
+
     # --- Hard anti-pattern filters ---
     reasons: list[str] = []
     tag = "COPYABLE"
+
+    if cfg.recent_active_days > 0:
+        min_vol_req = max(0.0, float(cfg.min_recent_volume_usd))
+        if recent_trades_count == 0 or recent_volume_usd <= 0.0:
+            tag = "INACTIVE_RECENT"
+            reasons.append(
+                f"近 {vol_window_days} 天无有效交易量（成交 0 笔，$0.00），不满足近期活跃要求"
+            )
+        elif min_vol_req > 0.0 and recent_volume_usd < min_vol_req:
+            tag = "INACTIVE_RECENT"
+            reasons.append(
+                f"近 {vol_window_days} 天交易量不足：${recent_volume_usd:,.2f}（要求 >= ${min_vol_req:,.2f}）"
+            )
+
+    if cfg.require_positive_recent_pnl and cfg.recent_pnl_days > 0:
+        if recent_pnl_usd <= 0.0:
+            if tag == "COPYABLE":
+                tag = "RECENT_LOSS"
+            reasons.append(
+                f"近 {pnl_window_days} 天净收益未达正值：${recent_pnl_usd:,.2f}（要求近 {pnl_window_days} 天收益 > 0）"
+            )
 
     if both_sides_ratio > cfg.max_both_sides_ratio:
         tag = "MM_BOT"
@@ -458,6 +495,11 @@ def analyze_trader(
         category_breakdown=category_breakdown,
         copyability_score=final_score,
         filter_verdict=verdict,
+        recent_volume_days=vol_window_days,
+        recent_volume_usd=round(recent_volume_usd, 2),
+        recent_trades_count=recent_trades_count,
+        recent_pnl_days=pnl_window_days,
+        recent_pnl_usd=round(recent_pnl_usd, 2),
     )
 
     return metrics, market_summaries

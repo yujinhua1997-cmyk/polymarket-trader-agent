@@ -122,6 +122,11 @@ class QuantMetrics:
     category_breakdown: dict[str, dict[str, float]]
     copyability_score: float  # 0 ~ 100
     filter_verdict: FilterVerdict
+    recent_volume_days: int = 7
+    recent_volume_usd: float = 0.0
+    recent_trades_count: int = 0
+    recent_pnl_days: int = 30
+    recent_pnl_usd: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """将量化指标卡片序列化为字典，供 Prompt 注入或 JSON 导出。"""

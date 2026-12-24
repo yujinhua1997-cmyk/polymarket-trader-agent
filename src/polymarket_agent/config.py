@@ -82,3 +82,7 @@ class CopyConstraints:
     max_single_market_profit_share: float = 0.65
     max_both_sides_ratio: float = 0.35
     max_trades_per_day: float = 40.0
+    recent_active_days: int = 0
+    min_recent_volume_usd: float = 0.0
+    recent_pnl_days: int = 0
+    require_positive_recent_pnl: bool = False

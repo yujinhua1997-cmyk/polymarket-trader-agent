@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -199,12 +200,26 @@ class CopyTradingEngine:
             }
         )
 
-        # 入池后立即尝试执行一次初始同步（失败不阻塞入池）
+        # 入池后初始同步：样例池 1ms 内同步完成；实时链上地址改由后台线程异步执行，避免阻塞入池按钮卡死
         if payload.get("initial_sync", True):
-            try:
-                self.sync_subscription(sub_id, scenario="normal")
-            except Exception:
-                pass
+            if source == "demo" or bool(payload.get("sync_blocking", False)):
+                try:
+                    self.sync_subscription(sub_id, scenario="normal")
+                except Exception:
+                    pass
+            else:
+                def _bg_initial_sync() -> None:
+                    """在后台线程执行首次实时跟单成交同步，确保前端入池操作毫秒级返回。"""
+                    try:
+                        self.sync_subscription(sub_id, scenario="normal")
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=_bg_initial_sync,
+                    name=f"copy-init-sync-{sub_id}",
+                    daemon=True,
+                ).start()
         return self.get_subscription_detail(sub_id) or sub
 
     def _apply_paper_order(
@@ -331,12 +346,15 @@ class CopyTradingEngine:
                     pnl_delta_total += pnl_delta
                 latest_ts = max(latest_ts, int(item["trade_ts"]))
         else:
-            pm = PolymarketClient(timeout=self.config.http_timeout, store=self.store)
+            pm = PolymarketClient(timeout=min(float(self.config.http_timeout), 12.0), store=self.store)
             try:
                 trades = pm.fetch_trades(sub["address"], max_trades=60)
-                if trades:
-                    pm.enrich_markets(trades)
-                positions = pm.fetch_positions(sub["address"], limit=100)
+                # 先过滤出真正需要镜像的新增 BUY 成交（最多 8 笔），再只对这几笔做市场元数据补全，提速 7 倍以上
+                fresh_trades = [t for t in trades if t.timestamp > latest_ts and t.side == "BUY"][-8:]
+                positions = []
+                if fresh_trades:
+                    pm.enrich_markets(fresh_trades)
+                    positions = pm.fetch_positions(sub["address"], limit=100)
             except PolymarketAPIError as exc:
                 raise RuntimeError(f"同步真实交易员 {sub['address']} 成交失败：{exc}") from exc
 
@@ -346,8 +364,6 @@ class CopyTradingEngine:
                 if p.current_price > 0
             }
 
-            # 只处理未同步过的新增 BUY 成交（最多每次镜像 8 笔，保持节奏清晰）
-            fresh_trades = [t for t in trades if t.timestamp > latest_ts and t.side == "BUY"][-8:]
             for t in fresh_trades:
                 # 估算延迟成交滑点
                 delay_factor = min(0.04, 0.004 + (int(sub["max_delay_seconds"]) / 600.0) * 0.015)

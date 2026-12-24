@@ -164,15 +164,35 @@ def parse_llm_profile(
     )
 
 
+VALID_LEADERBOARD_CATEGORIES = ("OVERALL", "ESPORTS", "SPORTS", "POLITICS", "CRYPTO", "ECONOMICS", "TECH")
+CATEGORY_TO_LEADERBOARD = {
+    "esports": "ESPORTS",
+    "esport": "ESPORTS",
+    "gaming": "ESPORTS",
+    "sports": "SPORTS",
+    "sport": "SPORTS",
+    "politics": "POLITICS",
+    "politic": "POLITICS",
+    "crypto": "CRYPTO",
+    "macro": "ECONOMICS",
+    "economics": "ECONOMICS",
+    "economy": "ECONOMICS",
+    "finance": "ECONOMICS",
+    "tech": "TECH",
+    "technology": "TECH",
+    "ai": "TECH",
+}
+
+
 def parse_intent_json(raw_text: str, defaults: dict[str, Any]) -> dict[str, Any]:
-    """解析并校验意图解析节点输出的筛选参数 JSON，缺失字段自动回退默认值。
+    """解析并校验意图解析节点输出的筛选参数与数据源调度 JSON，缺失字段自动回退默认值。
 
     Args:
         raw_text: LLM 返回的原始 JSON 文本。
         defaults: 界面或请求传入的默认参数字典。
 
     Returns:
-        规范化后的筛选参数字典。
+        规范化后的筛选参数与数据源调度字典。
     """
     cleaned = _strip_code_fence(raw_text)
     data = json.loads(cleaned)
@@ -194,11 +214,56 @@ def parse_intent_json(raw_text: str, defaults: dict[str, Any]) -> dict[str, Any]
         else list(defaults.get("preferred_categories") or [])
     )
 
+    lb_cats_raw = data.get("leaderboard_categories")
+    leaderboard_categories: list[str] = []
+    if isinstance(lb_cats_raw, list):
+        for item in lb_cats_raw:
+            up = str(item).strip().upper()
+            if up in VALID_LEADERBOARD_CATEGORIES and up not in leaderboard_categories:
+                leaderboard_categories.append(up)
+
+    if not leaderboard_categories:
+        for pref in preferred_categories:
+            mapped = CATEGORY_TO_LEADERBOARD.get(pref.lower())
+            if mapped and mapped not in leaderboard_categories:
+                leaderboard_categories.append(mapped)
+
     lb_cat = str(data.get("leaderboard_category") or defaults.get("leaderboard_category") or "OVERALL").upper()
-    if lb_cat not in ("OVERALL", "POLITICS", "CRYPTO", "SPORTS"):
+    if lb_cat not in VALID_LEADERBOARD_CATEGORIES:
         lb_cat = "OVERALL"
 
+    if not leaderboard_categories:
+        leaderboard_categories = [lb_cat]
+    elif lb_cat == "OVERALL" and len(leaderboard_categories) >= 1:
+        lb_cat = leaderboard_categories[0]
+
+    raw_source = str(data.get("source") or defaults.get("inferred_source") or "leaderboard").strip().lower()
+    if raw_source not in ("leaderboard", "demo_pool", "custom_addresses"):
+        raw_source = "leaderboard"
+
+    candidate_limit = int(_num("candidate_limit", float(defaults.get("candidate_limit", 10)), 1.0, 60.0))
+
+    recent_active_days = int(_num("recent_active_days", float(defaults.get("recent_active_days", 0)), 0.0, 365.0))
+    min_recent_volume_usd = round(
+        _num("min_recent_volume_usd", float(defaults.get("min_recent_volume_usd", 0.0)), 0.0, 100_000_000.0), 2
+    )
+    if recent_active_days > 0 and min_recent_volume_usd <= 0:
+        min_recent_volume_usd = 1.0
+
+    recent_pnl_days = int(_num("recent_pnl_days", float(defaults.get("recent_pnl_days", 0)), 0.0, 365.0))
+    require_positive_recent_pnl = bool(data.get("require_positive_recent_pnl", defaults.get("require_positive_recent_pnl", False)))
+    if require_positive_recent_pnl and recent_pnl_days <= 0:
+        recent_pnl_days = 30
+
+    lb_period = str(data.get("leaderboard_time_period") or defaults.get("leaderboard_time_period") or "MONTH").strip().upper()
+    if lb_period not in ("DAY", "WEEK", "MONTH", "ALL"):
+        lb_period = "MONTH"
+
+    prefer_high_score = bool(data.get("prefer_high_score", defaults.get("prefer_high_score", False)))
+
     return {
+        "source": raw_source,
+        "candidate_limit": candidate_limit,
         "capital_usd": round(_num("capital_usd", float(defaults.get("capital_usd", 5000.0)), 100.0, 10_000_000.0), 2),
         "sim_delay_seconds": int(_num("sim_delay_seconds", float(defaults.get("sim_delay_seconds", 60)), 5.0, 3600.0)),
         "min_median_holding_hours": round(
@@ -209,7 +274,14 @@ def parse_intent_json(raw_text: str, defaults: dict[str, Any]) -> dict[str, Any]
             2,
         ),
         "preferred_categories": preferred_categories,
+        "leaderboard_categories": leaderboard_categories,
         "leaderboard_category": lb_cat,
+        "leaderboard_time_period": lb_period,
+        "recent_active_days": recent_active_days,
+        "min_recent_volume_usd": min_recent_volume_usd,
+        "recent_pnl_days": recent_pnl_days,
+        "require_positive_recent_pnl": require_positive_recent_pnl,
+        "prefer_high_score": prefer_high_score,
         "summary": str(data.get("summary") or "按用户设定的跟单约束执行批量海选").strip(),
     }
 

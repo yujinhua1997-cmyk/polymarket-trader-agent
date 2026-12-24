@@ -173,6 +173,124 @@ class TestV1WorkflowAndWeb(unittest.TestCase):
         _, reports = self._http_json("/api/reports")
         self.assertGreaterEqual(len(reports["reports"]), 1)
 
+    def test_natural_language_intent_drives_source_limit_delay_and_multiboards(self) -> None:
+        """验证自然语言海选目标可真正覆盖数据源、人数、资金、延迟与多板块排行榜，而不再锁死样例池。"""
+        from polymarket_agent.workflows.batch_workflow import _deterministic_intent_parse
+
+        defaults = {
+            "inferred_source": "leaderboard",
+            "candidate_limit": 6,
+            "capital_usd": 5000.0,
+            "sim_delay_seconds": 60,
+            "min_median_holding_hours": 2.0,
+            "min_market_liquidity_usd": 20000.0,
+            "preferred_categories": [],
+            "leaderboard_category": "OVERALL",
+        }
+
+        # 场景 1：用户真实输入的电竞+体育+2000美元+5秒+20名
+        parsed = _deterministic_intent_parse(
+            "帮我找适合 2000 美元、手动 5秒延迟跟单、专注电竞和体育板块的顶级交易员20名",
+            defaults,
+        )
+        self.assertEqual(parsed["source"], "leaderboard")
+        self.assertEqual(parsed["candidate_limit"], 20)
+        self.assertEqual(parsed["capital_usd"], 2000.0)
+        self.assertEqual(parsed["sim_delay_seconds"], 5)
+        self.assertLessEqual(parsed["min_median_holding_hours"], 1.0)
+        self.assertEqual(parsed["preferred_categories"], ["Esports", "Sports"])
+        self.assertEqual(parsed["leaderboard_categories"], ["ESPORTS", "SPORTS"])
+
+        # 场景 2：自然语言里直接粘贴 0x 地址 -> 自动切 custom_addresses
+        parsed_addr = _deterministic_intent_parse(
+            "帮我分析 0x92839e2d4f467ae41dc141913585afad1d474277 这个钱包，15秒自动跟单",
+            defaults,
+        )
+        self.assertEqual(parsed_addr["source"], "custom_addresses")
+        self.assertEqual(parsed_addr["sim_delay_seconds"], 15)
+
+        # 场景 3：source=auto 且自然语言明确说“样例池” -> 自动走 demo_pool 并覆盖人数为 4
+        status, created = self._http_json(
+            "/api/tasks/batch-scan",
+            method="POST",
+            body={
+                "user_goal": "在内置样例池里找前4名、3000美元资金、30秒延迟的交易员",
+                "source": "auto",
+                "candidate_limit": 10,
+                "sim_delay_seconds": 60,
+                "capital_usd": 5000,
+                "use_deepseek": False,
+                "require_human_review": True,
+                "simulate_pacing": False,
+            },
+        )
+        self.assertEqual(status, 202)
+        paused = self._wait_for_status(created["task_id"], {"waiting_review", "failed"})
+        self.assertEqual(paused["status"], "waiting_review")
+        pc = paused["checkpoint"]["parsed_constraints"]
+        self.assertEqual(pc["effective_source"], "demo_pool")
+        self.assertEqual(pc["effective_limit"], 4)
+        self.assertEqual(pc["capital_usd"], 3000.0)
+        self.assertEqual(pc["sim_delay_seconds"], 30)
+        self.assertEqual(len(paused["checkpoint"]["candidate_cards"]), 4)
+
+    def test_recent_activity_and_recent_pnl_constraints_parse_and_filter(self) -> None:
+        """验证“近7天必须有交易量、近一个月收益为正”能被意图解析并落入量化硬过滤引擎拦截。"""
+        from polymarket_agent.analytics.quant_engine import analyze_trader
+        from polymarket_agent.config import CopyConstraints
+        from polymarket_agent.demo_data import get_demo_cases
+        from polymarket_agent.workflows.batch_workflow import _deterministic_intent_parse
+
+        parsed = _deterministic_intent_parse(
+            "帮我找适合 5000 美元、手动 5秒延迟跟单、的任意板块的顶级交易员 40名，高分交易员给我多一点，并且近7天必须有交易量的、近一个月收益为正的。",
+            {"candidate_limit": 10, "capital_usd": 5000.0, "sim_delay_seconds": 60},
+        )
+        self.assertEqual(parsed["candidate_limit"], 40)
+        self.assertEqual(parsed["sim_delay_seconds"], 5)
+        self.assertEqual(parsed["recent_active_days"], 7)
+        self.assertGreaterEqual(parsed["min_recent_volume_usd"], 1.0)
+        self.assertEqual(parsed["recent_pnl_days"], 30)
+        self.assertTrue(parsed["require_positive_recent_pnl"])
+        self.assertTrue(parsed["prefer_high_score"])
+        self.assertEqual(parsed["leaderboard_time_period"], "MONTH")
+
+        # 构造量化验证：最近成交后 2 天应通过；最近成交后 10 天（近 7 天无成交）必须触发 INACTIVE_RECENT
+        case = get_demo_cases()["swing_alpha"]
+        last_trade_ts = max(t.timestamp for t in case.trades)
+        strict_cfg = CopyConstraints(
+            recent_active_days=7,
+            min_recent_volume_usd=1.0,
+            recent_pnl_days=30,
+            require_positive_recent_pnl=True,
+        )
+        # 活跃时间基准下应通过
+        m_ok, _ = analyze_trader(
+            address=case.address,
+            trades=case.trades,
+            open_positions=case.open_positions,
+            closed_positions=case.closed_positions,
+            price_histories=case.price_histories,
+            constraints=strict_cfg,
+            reference_now_ts=last_trade_ts + 2 * 86400,
+        )
+        self.assertTrue(m_ok.filter_verdict.passed)
+        self.assertGreater(m_ok.recent_volume_usd, 0.0)
+        self.assertGreater(m_ok.recent_pnl_usd, 0.0)
+
+        # 距离最后成交 10 天后，近 7 天交易量为 0 -> 必须被 INACTIVE_RECENT 拦截
+        m_stale, _ = analyze_trader(
+            address=case.address,
+            trades=case.trades,
+            open_positions=case.open_positions,
+            closed_positions=case.closed_positions,
+            price_histories=case.price_histories,
+            constraints=strict_cfg,
+            reference_now_ts=last_trade_ts + 10 * 86400,
+        )
+        self.assertFalse(m_stale.filter_verdict.passed)
+        self.assertEqual(m_stale.filter_verdict.tag, "INACTIVE_RECENT")
+        self.assertEqual(m_stale.recent_trades_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

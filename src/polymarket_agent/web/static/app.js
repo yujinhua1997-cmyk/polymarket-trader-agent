@@ -64,15 +64,28 @@ function verdictBadgeHtml(verdict) {
 }
 
 async function apiFetch(url, options = {}) {
-  const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
-  const data = await resp.json();
-  if (!resp.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+  const timeoutMs = options.timeoutMs ?? 60000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      ...options,
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("请求超时，请稍后重试");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-  return data;
 }
 
 /* ---------- 初始化与顶部状态 ---------- */
@@ -215,6 +228,15 @@ function renderCandidatesTable(cards, recommendedAddresses = [], selectedAddress
     const m = card.metrics;
     const fv = m.filter_verdict;
     const checked = defaultChecked.has(card.address.toLowerCase());
+    const cm = card.category_match || {};
+    const cmBadge =
+      cm.matched_categories && cm.matched_categories.length
+        ? `<div style="margin-top:3px;"><span class="badge badge-pass" style="font-size:10px;padding:1px 6px;">命中板块: ${escapeHtml(cm.matched_categories.join(", "))}</span></div>`
+        : cm.source_board && !["DEMO", "CUSTOM", "OVERALL"].includes(cm.source_board)
+        ? `<div style="margin-top:3px;"><span class="badge badge-running" style="font-size:10px;padding:1px 6px;">榜单: ${escapeHtml(cm.source_board)}</span></div>`
+        : cm.matched === false
+        ? `<div style="margin-top:3px;"><span class="badge" style="font-size:10px;padding:1px 6px;opacity:.7;">非目标板块</span></div>`
+        : "";
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td>
@@ -224,13 +246,14 @@ function renderCandidatesTable(cards, recommendedAddresses = [], selectedAddress
       <td>
         <div><strong>${escapeHtml(card.display_name || card.address.slice(0, 10))}</strong></div>
         <div class="mono">${escapeHtml(card.address.slice(0, 14))}...${escapeHtml(card.address.slice(-4))}</div>
+        ${cmBadge}
       </td>
       <td><strong>${Number(m.copyability_score).toFixed(1)}</strong> / 100</td>
       <td>${tagBadgeHtml(fv.passed, fv.tag)}</td>
       <td class="${m.total_pnl_usd >= 0 ? "pos" : "neg"}">${fmtUsd(m.total_pnl_usd)}<br><span class="mono">ROI ${fmtPct(m.overall_roi)}</span></td>
       <td class="${m.delayed_total_pnl_usd >= 0 ? "pos" : "neg"}">${fmtUsd(m.delayed_total_pnl_usd)}<br><span class="mono">留存 ${fmtPct(m.delay_retention_ratio)}</span></td>
       <td>${fmtPct(m.win_rate)}<br><span class="mono">PF ${Number(m.profit_factor).toFixed(2)}</span></td>
-      <td>${Number(m.median_holding_hours).toFixed(1)}h<br><span class="mono">流动性 ${fmtUsd(m.median_market_liquidity_usd)}</span></td>
+      <td>${Number(m.median_holding_hours).toFixed(1)}h<br><span class="mono">流动性 ${fmtUsd(m.median_market_liquidity_usd)}</span><br><span class="mono">近${m.recent_volume_days || 7}d量 ${fmtUsd(m.recent_volume_usd || 0)} (${m.recent_trades_count || 0}笔)</span><br><span class="mono ${(m.recent_pnl_usd || 0) >= 0 ? "pos" : "neg"}">近${m.recent_pnl_days || 30}d收益 ${fmtUsd(m.recent_pnl_usd || 0)}</span></td>
       <td>${verdictBadgeHtml(card.llm_profile?.verdict)}</td>
       <td>
         <div class="row-actions">
@@ -413,6 +436,8 @@ function renderTraderDetailHtml(report) {
       <div class="kpi"><div class="kpi-label">中位持仓 / 均价</div><div class="kpi-val">${Number(m.median_holding_hours).toFixed(1)}h / ${Number(m.avg_entry_price).toFixed(3)}</div></div>
       <div class="kpi"><div class="kpi-label">双边挂单占比 / 集中度</div><div class="kpi-val">${fmtPct(m.both_sides_market_ratio)} / ${fmtPct(m.top_market_profit_share)}</div></div>
       <div class="kpi"><div class="kpi-label">最大回撤 / 中位流动性</div><div class="kpi-val">${fmtUsd(m.max_drawdown_usd)} / ${fmtUsd(m.median_market_liquidity_usd)}</div></div>
+      <div class="kpi"><div class="kpi-label">近 ${m.recent_volume_days || 7} 天成交量 / 笔数</div><div class="kpi-val">${fmtUsd(m.recent_volume_usd || 0)} (${m.recent_trades_count || 0} 笔)</div></div>
+      <div class="kpi"><div class="kpi-label">近 ${m.recent_pnl_days || 30} 天净收益</div><div class="kpi-val ${(m.recent_pnl_usd || 0) >= 0 ? "pos" : "neg"}">${fmtUsd(m.recent_pnl_usd || 0)}</div></div>
     </div>
     ${
       catsRows
@@ -443,6 +468,28 @@ function closeTraderModal() {
 }
 
 /* ---------- 绑定与回放批量海选任务 ---------- */
+function formatParsedConstraintsLine(pc) {
+  if (!pc) return "";
+  const src = pc.effective_source || pc.source || "-";
+  const lim = pc.effective_limit || pc.candidate_limit || "-";
+  const boards = (pc.effective_leaderboard_categories || pc.leaderboard_categories || []).join("+") || pc.leaderboard_category || "-";
+  const period = pc.effective_time_period || pc.leaderboard_time_period || "MONTH";
+  const cats = (pc.preferred_categories || []).join("/") || "全板块";
+  const extras = [];
+  if (Number(pc.recent_active_days || 0) > 0) {
+    const minV = Number(pc.min_recent_volume_usd || 0);
+    extras.push(`近${pc.recent_active_days}天${minV > 1 ? `交易量>=${fmtUsd(minV)}` : "必须有交易量"}`);
+  }
+  if (pc.require_positive_recent_pnl && Number(pc.recent_pnl_days || 0) > 0) {
+    extras.push(`近${pc.recent_pnl_days}天收益>0`);
+  }
+  if (pc.prefer_high_score) {
+    extras.push("高分优先扩容");
+  }
+  const extraStr = extras.length ? ` · 附加硬约束 [${extras.join(" & ")}]` : "";
+  return `生效意图：数据源 [${src}] · 上限 ${lim} 人 · 资金 ${fmtUsd(pc.capital_usd)} · 延迟 ${pc.sim_delay_seconds}s · 榜单 [${boards}/${period}] · 板块 [${cats}]${extraStr}${pc.summary ? ` — ${pc.summary}` : ""}`;
+}
+
 function applyBatchTaskSnapshot(task) {
   state.activeBatchTaskId = task.task_id;
   $("workflow-panel").classList.remove("hidden");
@@ -453,8 +500,8 @@ function applyBatchTaskSnapshot(task) {
   badge.className = `badge ${statusBadgeClass(task.status)}`;
 
   const cp = task.checkpoint || {};
-  $("parsed-summary").textContent = cp.parsed_constraints?.summary
-    ? `解析策略：${cp.parsed_constraints.summary}`
+  $("parsed-summary").textContent = cp.parsed_constraints
+    ? formatParsedConstraintsLine(cp.parsed_constraints)
     : "";
 
   renderWorkflowNodes(task.current_node, cp.completed_nodes || [], task.status);
@@ -484,6 +531,9 @@ function subscribeBatchTask(taskId, afterId = 0) {
     appendSseLog(evt);
     if (evt.payload && typeof evt.payload.current === "number" && typeof evt.payload.total === "number") {
       updateProgress(evt.payload.current, evt.payload.total);
+    }
+    if (evt.event_type === "node_info" && evt.node === "parse_intent" && evt.payload && evt.payload.parsed_constraints) {
+      $("parsed-summary").textContent = formatParsedConstraintsLine(evt.payload.parsed_constraints);
     }
     if (evt.event_type === "node_enter") {
       renderWorkflowNodes(evt.node, [], "running");
@@ -617,6 +667,7 @@ function openCopyModal(opts) {
   $("cm-interval").value = opts.review_interval_hours ?? 4;
   $("cm-avoid").value = (opts.avoid_categories || []).join(", ");
   $("cm-auto-apply").checked = opts.auto_apply_ai !== false;
+  $("cm-submit-btn").disabled = false;
   $("cm-submit-btn").textContent = isEdit ? "保存参数修改" : "确认加入并开始模拟跟单";
   $("copy-modal").classList.remove("hidden");
 }
@@ -1602,8 +1653,11 @@ document.addEventListener("DOMContentLoaded", () => {
       auto_apply_ai: $("cm-auto-apply").checked,
       baseline_metrics: state.enrollBaselineMetrics || {},
     };
+    const submitBtn = $("cm-submit-btn");
+    const origBtnText = submitBtn.textContent;
     try {
-      $("cm-submit-btn").disabled = true;
+      submitBtn.disabled = true;
+      submitBtn.textContent = mode === "edit" ? "正在保存参数..." : "正在加入模拟跟单...";
       if (mode === "edit") {
         const subId = $("cm-sub-id").value;
         await apiFetch(`/api/copy/subscriptions/${encodeURIComponent(subId)}/params`, {
@@ -1621,11 +1675,18 @@ document.addEventListener("DOMContentLoaded", () => {
         state.selectedCopySubId = created.sub_id;
         switchTab("copy");
         loadHealth();
+        // 实时地址的首次成交同步在后台异步运行，3 秒后自动刷新一次列表展示最新镜像订单
+        setTimeout(() => {
+          if (document.querySelector("#tab-copy.active")) {
+            loadCopyPortfolio();
+          }
+        }, 3000);
       }
     } catch (err) {
       alert(`保存失败：${err.message}`);
     } finally {
-      $("cm-submit-btn").disabled = false;
+      submitBtn.disabled = false;
+      submitBtn.textContent = origBtnText;
     }
   });
 
