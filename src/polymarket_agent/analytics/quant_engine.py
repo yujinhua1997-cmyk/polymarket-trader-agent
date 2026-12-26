@@ -201,12 +201,25 @@ def analyze_trader(
                 is_both_sides = True
 
         # Holding duration estimate
+        title_low = title.lower()
+        is_ultra_short_market = any(
+            k in title_low for k in ("up or down", "5m", "15m", "5-min", "15-min", "next 5", "next 15")
+        )
         if buy_trades and sell_trades:
             holding_hours = max(0.02, (sell_trades[-1].timestamp - buy_trades[0].timestamp) / 3600.0)
         elif buy_trades:
-            # Held to settlement or still open
-            end_ref = max(last_ts, now_ts) if any(not p.closed for p in pos_by_condition.get(cid, [])) else last_ts
-            holding_hours = max(0.25, (end_ref - buy_trades[0].timestamp) / 3600.0)
+            # 只有 BUY 没有 SELL：要么仍在持仓，要么买入后持有至结算（最典型的稳健可跟单波段风格）
+            has_open_pos = any(not p.closed for p in pos_by_condition.get(cid, []))
+            if has_open_pos:
+                end_ref = max(last_ts, now_ts)
+                holding_hours = max(0.25, (end_ref - buy_trades[0].timestamp) / 3600.0)
+            else:
+                span_h = (last_ts - buy_trades[0].timestamp) / 3600.0
+                if is_ultra_short_market:
+                    holding_hours = max(0.15, span_h)
+                else:
+                    # 非超短 5m/15m 盘口的“买入持有至结算”不应因单笔建仓(last_ts==first_ts)被误判为 0.25h 高频短线
+                    holding_hours = max(12.0, span_h)
         else:
             holding_hours = max(0.05, (last_ts - first_ts) / 3600.0)
 

@@ -291,6 +291,64 @@ class TestV1WorkflowAndWeb(unittest.TestCase):
         self.assertEqual(m_stale.filter_verdict.tag, "INACTIVE_RECENT")
         self.assertEqual(m_stale.recent_trades_count, 0)
 
+    def test_similar_trader_profile_search_workflow_and_seeds_api(self) -> None:
+        """验证批量海选支持通过交易员画像搜索类似交易员：意图解析、排除种子自身、6维打分排序与种子列表接口。"""
+        from polymarket_agent.workflows.batch_workflow import _deterministic_intent_parse
+
+        # 1. 自然语言带 0x 地址要求找“类似交易员”时，应设为 similar_to_trader 且 source=leaderboard
+        parsed = _deterministic_intent_parse(
+            "帮我找和 0x92839e2d4f467ae41dc141913585afad1d474277 画像类似的高分交易员 15 名",
+            {"candidate_limit": 10, "capital_usd": 5000.0, "sim_delay_seconds": 60},
+        )
+        self.assertEqual(parsed["similar_to_trader"], "0x92839e2d4f467ae41dc141913585afad1d474277")
+        self.assertEqual(parsed["source"], "leaderboard")
+        self.assertEqual(parsed["candidate_limit"], 15)
+
+        # 2. 种子列表接口可用
+        st, seeds_res = self._http_json("/api/traders/seeds")
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(len(seeds_res["seeds"]), 6)
+
+        # 3. 端到端批量相似画像海选：以 swing_alpha 为种子，在样例池中搜最像它的交易员
+        status, created = self._http_json(
+            "/api/tasks/batch-scan",
+            method="POST",
+            body={
+                "user_goal": "找和 swing_alpha 风格类似的稳健波段交易员",
+                "source": "demo_pool",
+                "similar_to_address": "swing_alpha",
+                "candidate_limit": 6,
+                "use_deepseek": False,
+                "require_human_review": True,
+                "simulate_pacing": False,
+            },
+        )
+        self.assertEqual(status, 202)
+        paused = self._wait_for_status(created["task_id"], {"waiting_review", "failed"})
+        self.assertEqual(paused["status"], "waiting_review")
+        cp = paused["checkpoint"]
+        seed_prof = cp.get("seed_trader_profile")
+        self.assertIsNotNone(seed_prof)
+        self.assertIn("swing_alpha", seed_prof["display_name"])
+
+        cards = cp["candidate_cards"]
+        # 6 个样例排除种子自身后应剩 5 位候选人
+        self.assertEqual(len(cards), 5)
+        self.assertNotIn(seed_prof["address"], [c["address"] for c in cards])
+
+        # 每位候选人都应带有 6 维画像相似度，且同为稳健波段风格的 politics_specialist 排名第 1
+        for c in cards:
+            sim = c.get("similarity")
+            self.assertIsNotNone(sim)
+            self.assertGreaterEqual(sim["similarity_score"], 0.0)
+            self.assertLessEqual(sim["similarity_score"], 100.0)
+            self.assertEqual(len(sim["dimension_scores"]), 6)
+            self.assertTrue(len(sim["match_reasons"]) >= 1)
+
+        self.assertIn("politics_specialist", cards[0]["display_name"])
+        mm_card = next(c for c in cards if "mm_bot" in c["display_name"])
+        self.assertGreater(cards[0]["similarity"]["similarity_score"], mm_card["similarity"]["similarity_score"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@
 const state = {
   workflowNodes: [],
   demoCases: [],
+  seedTraders: [],
   activeBatchTaskId: null,
   activeBatchES: null,
   activeBatchCards: [],
@@ -10,6 +11,10 @@ const state = {
   activeSingleReport: null,
   copySubscriptions: [],
   selectedCopySubId: null,
+  copySort: { field: null, dir: "desc" },
+  liveSubscriptions: [],
+  selectedLiveSubId: null,
+  promotingPaperSub: null,
   enrollBaselineMetrics: {},
   chatSessions: [],
   activeSessionId: null,
@@ -107,7 +112,7 @@ async function loadHealth() {
     }
 
     const s = info.stats || {};
-    $("stats-pill").textContent = `任务 ${s.tasks_count || 0} · 模拟跟单 ${s.copy_active_count || 0} · 会话 ${s.sessions_count || 0} · 记忆 ${s.memories_count || 0} · Traces ${s.llm_traces_count || 0}`;
+    $("stats-pill").textContent = `任务 ${s.tasks_count || 0} · 模拟跟单 ${s.copy_active_count || 0} · 实盘跟单 ${s.live_active_count || 0} · 会话 ${s.sessions_count || 0} · 记忆 ${s.memories_count || 0}`;
 
     const sched = info.copy_scheduler || {};
     const schedPill = $("scheduler-pill");
@@ -120,6 +125,7 @@ async function loadHealth() {
     }
 
     renderDemoChips();
+    loadSeedTraders();
   } catch (err) {
     $("deepseek-pill").textContent = `服务异常: ${err.message}`;
     $("deepseek-pill").className = "pill pill-warn";
@@ -144,6 +150,69 @@ function renderDemoChips() {
   });
 }
 
+async function loadSeedTraders() {
+  try {
+    const res = await apiFetch("/api/traders/seeds");
+    state.seedTraders = res.seeds || [];
+    const sel = $("batch-seed-select");
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML =
+      `<option value="">-- 不启用相似画像搜索（常规海选） --</option>` +
+      state.seedTraders
+        .map((s) => {
+          const scoreTxt = s.copyability_score > 0 ? ` · ${Number(s.copyability_score).toFixed(1)}分` : "";
+          const catTxt = s.categories && s.categories.length ? ` [${s.categories.join("/")}]` : "";
+          return `<option value="${escapeHtml(s.address)}">${escapeHtml(s.display_name)}${scoreTxt}${escapeHtml(catTxt)}</option>`;
+        })
+        .join("");
+    if (prev && state.seedTraders.some((x) => x.address === prev)) {
+      sel.value = prev;
+    }
+  } catch (err) {
+    console.error("Failed loading seed traders:", err);
+  }
+}
+
+function jumpToSimilarSearch(address, displayName) {
+  switchTab("batch");
+  $("batch-seed-address").value = address;
+  const sel = $("batch-seed-select");
+  if (sel && Array.from(sel.options).some((o) => o.value.toLowerCase() === address.toLowerCase())) {
+    sel.value = address.toLowerCase();
+  } else if (sel) {
+    sel.value = "";
+  }
+  const label = displayName || `${address.slice(0, 10)}...`;
+  $("user-goal").value = `帮我找和 ${label} (${address}) 画像风格类似、近7天有交易量、近一个月收益为正的高分可跟单交易员 15 名`;
+  $("batch-source").value = "auto";
+  $("custom-addresses-wrap").classList.add("hidden");
+  $("user-goal").scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+function renderSeedProfileCard(seed) {
+  const el = $("seed-profile-card");
+  if (!el) return;
+  if (!seed) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  const cats = (seed.dominant_categories || []).join(" / ") || "全板块";
+  const boards = (seed.leaderboard_categories || []).join("+") || "OVERALL";
+  el.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div><strong>🎯 相似画像检索基准（种子交易员）：${escapeHtml(seed.display_name || seed.address)}</strong> <span class="mono">${escapeHtml(seed.address)}</span></div>
+      <span class="badge badge-sim">自动召回榜单：${escapeHtml(boards)}</span>
+    </div>
+    <div class="mono" style="margin-top:6px;">
+      优势赛道：<strong>${escapeHtml(cats)}</strong> · 可跟单分 ${Number(seed.copyability_score || 0).toFixed(1)} · 中位持仓 ${Number(seed.median_holding_hours || 0).toFixed(1)}h · 日均 ${Number(seed.trades_per_day || 0).toFixed(1)} 笔 · 入场均价 ${Number(seed.avg_entry_price || 0).toFixed(2)} · 胜率 ${fmtPct(seed.win_rate || 0)}
+    </div>
+    ${seed.style_summary ? `<div style="margin-top:4px;font-size:12px;color:#e2e8f0;">风格画像：${escapeHtml(seed.style_summary)}</div>` : ""}
+  `;
+}
+
 /* ---------- Tab 切换 ---------- */
 function switchTab(tabName) {
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
@@ -153,6 +222,9 @@ function switchTab(tabName) {
   }
   if (tabName === "copy") {
     loadCopyPortfolio();
+  }
+  if (tabName === "live") {
+    loadLivePortfolio();
   }
   if (tabName === "chat") {
     loadChatWorkspace();
@@ -237,6 +309,14 @@ function renderCandidatesTable(cards, recommendedAddresses = [], selectedAddress
         : cm.matched === false
         ? `<div style="margin-top:3px;"><span class="badge" style="font-size:10px;padding:1px 6px;opacity:.7;">非目标板块</span></div>`
         : "";
+    const sim = card.similarity || null;
+    const simBadge = sim
+      ? `<div style="margin-top:3px;"><span class="badge badge-sim" style="font-size:10px;padding:1px 6px;">画像相似度 ${Number(sim.similarity_score).toFixed(1)}%</span></div>${
+          sim.match_reasons && sim.match_reasons.length
+            ? `<div class="mono" style="font-size:11px;color:#c4b5fd;margin-top:2px;">${escapeHtml(sim.match_reasons.slice(0, 2).join(" · "))}</div>`
+            : ""
+        }`
+      : "";
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td>
@@ -246,9 +326,10 @@ function renderCandidatesTable(cards, recommendedAddresses = [], selectedAddress
       <td>
         <div><strong>${escapeHtml(card.display_name || card.address.slice(0, 10))}</strong></div>
         <div class="mono">${escapeHtml(card.address.slice(0, 14))}...${escapeHtml(card.address.slice(-4))}</div>
+        ${simBadge}
         ${cmBadge}
       </td>
-      <td><strong>${Number(m.copyability_score).toFixed(1)}</strong> / 100</td>
+      <td><strong>${Number(m.copyability_score).toFixed(1)}</strong> / 100${sim ? `<br><span class="mono" style="color:#c4b5fd;">相似 ${Number(sim.similarity_score).toFixed(1)}%</span>` : ""}</td>
       <td>${tagBadgeHtml(fv.passed, fv.tag)}</td>
       <td class="${m.total_pnl_usd >= 0 ? "pos" : "neg"}">${fmtUsd(m.total_pnl_usd)}<br><span class="mono">ROI ${fmtPct(m.overall_roi)}</span></td>
       <td class="${m.delayed_total_pnl_usd >= 0 ? "pos" : "neg"}">${fmtUsd(m.delayed_total_pnl_usd)}<br><span class="mono">留存 ${fmtPct(m.delay_retention_ratio)}</span></td>
@@ -258,6 +339,7 @@ function renderCandidatesTable(cards, recommendedAddresses = [], selectedAddress
       <td>
         <div class="row-actions">
           <button type="button" class="btn btn-secondary btn-detail" data-idx="${idx}">详情</button>
+          <button type="button" class="btn btn-secondary btn-similar-card" data-idx="${idx}" title="按此交易员画像搜索类似交易员">🔍 找类似</button>
           <button type="button" class="btn btn-primary btn-sm btn-enroll-card" data-idx="${idx}">+ 模拟跟单</button>
         </div>
       </td>
@@ -269,6 +351,13 @@ function renderCandidatesTable(cards, recommendedAddresses = [], selectedAddress
     btn.addEventListener("click", () => {
       const card = state.activeBatchCards[Number(btn.dataset.idx)];
       if (card) openTraderModal(card);
+    });
+  });
+
+  tbody.querySelectorAll(".btn-similar-card").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const card = state.activeBatchCards[Number(btn.dataset.idx)];
+      if (card) jumpToSimilarSearch(card.address, card.display_name);
     });
   });
 
@@ -413,12 +502,35 @@ function renderTraderDetailHtml(report) {
       </div>`
     : `<div class="section-block"><h4>DeepSeek 定性画像</h4><p class="hint">本次体检未启用 LLM 定性分析。</p></div>`;
 
+  const sim = report.similarity || null;
+  const simSectionHtml = sim
+    ? (() => {
+        const d = sim.dimension_scores || {};
+        return `
+          <div class="section-block" style="border-color:rgba(167,139,250,.45);margin-bottom:12px;">
+            <h4 style="color:#ddd6fe;">🎯 与种子交易员 6 维画像相似度：${Number(sim.similarity_score).toFixed(1)}%</h4>
+            <div class="sim-dims-grid">
+              <div class="sim-dim-item">赛道分布：<strong>${Number(d.category || 0).toFixed(1)}%</strong></div>
+              <div class="sim-dim-item">持仓周期：<strong>${Number(d.holding_style || 0).toFixed(1)}%</strong></div>
+              <div class="sim-dim-item">交易频率：<strong>${Number(d.trade_frequency || 0).toFixed(1)}%</strong></div>
+              <div class="sim-dim-item">入场赔率：<strong>${Number(d.entry_price_style || 0).toFixed(1)}%</strong></div>
+              <div class="sim-dim-item">胜率/盈亏比：<strong>${Number(d.win_pf_structure || 0).toFixed(1)}%</strong></div>
+              <div class="sim-dim-item">流动性/集中度：<strong>${Number(d.liquidity_concentration || 0).toFixed(1)}%</strong></div>
+            </div>
+            <div style="font-size:12px;color:#c4b5fd;">相似点：${escapeHtml((sim.match_reasons || []).join("；") || "-")}</div>
+            ${sim.diff_notes && sim.diff_notes.length ? `<div style="font-size:12px;color:#fca5a5;margin-top:3px;">差异提示：${escapeHtml(sim.diff_notes.join("；"))}</div>` : ""}
+          </div>`;
+      })()
+    : "";
+
   return `
     <div style="margin-bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
       <span class="mono">${escapeHtml(report.address)}</span>
       ${tagBadgeHtml(fv.passed, fv.tag)}
       <span class="badge">可跟单分 ${Number(m.copyability_score).toFixed(1)} / 100</span>
+      ${sim ? `<span class="badge badge-sim">画像相似度 ${Number(sim.similarity_score).toFixed(1)}%</span>` : ""}
     </div>
+    ${simSectionHtml}
     ${
       fv.reasons && fv.reasons.length
         ? `<div class="section-block" style="border-color:rgba(239,68,68,.4);margin-bottom:12px;">
@@ -503,6 +615,7 @@ function applyBatchTaskSnapshot(task) {
   $("parsed-summary").textContent = cp.parsed_constraints
     ? formatParsedConstraintsLine(cp.parsed_constraints)
     : "";
+  renderSeedProfileCard((task.result && task.result.seed_trader_profile) || cp.seed_trader_profile || null);
 
   renderWorkflowNodes(task.current_node, cp.completed_nodes || [], task.status);
   updateProgress(task.progress_current || 0, task.progress_total || 0);
@@ -535,6 +648,9 @@ function subscribeBatchTask(taskId, afterId = 0) {
     if (evt.event_type === "node_info" && evt.node === "parse_intent" && evt.payload && evt.payload.parsed_constraints) {
       $("parsed-summary").textContent = formatParsedConstraintsLine(evt.payload.parsed_constraints);
     }
+    if (evt.event_type === "seed_profile_ready" && evt.payload && evt.payload.seed_trader_profile) {
+      renderSeedProfileCard(evt.payload.seed_trader_profile);
+    }
     if (evt.event_type === "node_enter") {
       renderWorkflowNodes(evt.node, [], "running");
       $("task-status-badge").textContent = "running";
@@ -547,7 +663,7 @@ function subscribeBatchTask(taskId, afterId = 0) {
     }
   };
 
-  ["created", "node_enter", "node_info", "node_warn", "progress", "candidate_done", "candidate_error", "waiting_review", "review_submitted", "completed", "failed", "cancelled", "cancel_requested"].forEach(
+  ["created", "node_enter", "node_info", "node_warn", "seed_profile_ready", "progress", "candidate_done", "candidate_error", "waiting_review", "review_submitted", "completed", "failed", "cancelled", "cancel_requested"].forEach(
     (name) => es.addEventListener(name, handleEvent)
   );
 
@@ -589,6 +705,7 @@ function showSingleResult(report) {
   state.activeSingleReport = report;
   $("single-result-panel").classList.remove("hidden");
   $("btn-single-enroll").classList.remove("hidden");
+  $("btn-single-find-similar").classList.remove("hidden");
   const badge = $("single-verdict-badge");
   const fv = report.metrics.filter_verdict;
   badge.textContent = `${fv.tag} · ${Number(report.metrics.copyability_score).toFixed(1)}分`;
@@ -610,11 +727,19 @@ function aiActionBadge(action) {
   return `<span class="badge badge-reject">STOP 停止跟单</span>`;
 }
 
-function orderStatusBadge(status) {
+function orderStatusBadge(status, pnlUsd = 0) {
+  if (status === "OPEN") return `<span class="badge badge-running">未平仓 OPEN</span>`;
+  if (status === "CLOSED_SOLD") {
+    return `<span class="badge ${Number(pnlUsd) >= 0 ? "badge-pass" : "badge-reject"}">已平仓·跟卖</span>`;
+  }
+  if (status === "CLOSED_SETTLED") {
+    return `<span class="badge ${Number(pnlUsd) >= 0 ? "badge-pass" : "badge-reject"}">已平仓·结算</span>`;
+  }
   if (status === "FILLED") return `<span class="badge badge-pass">已成交</span>`;
-  if (status === "STOPPED_OUT") return `<span class="badge badge-warn">触发止损</span>`;
+  if (status === "STOPPED_OUT") return `<span class="badge badge-warn">已平仓·止损</span>`;
   if (status === "SKIPPED_AVOID_CATEGORY") return `<span class="badge badge-reject">黑名单拦截</span>`;
   if (status === "SKIPPED_SLIPPAGE") return `<span class="badge badge-reject">滑点超限拦截</span>`;
+  if (status === "SKIPPED_CAP") return `<span class="badge badge-reject">现金不足拦截</span>`;
   return `<span class="badge">${escapeHtml(status)}</span>`;
 }
 
@@ -676,6 +801,116 @@ function closeCopyModal() {
   $("copy-modal").classList.add("hidden");
 }
 
+function getSortedCopySubscriptions() {
+  const list = [...(state.copySubscriptions || [])];
+  const { field, dir } = state.copySort || {};
+  if (!field) return list;
+
+  const statusOrder = { active: 1, paused: 2, stopped: 3 };
+  const valOf = (sub) => {
+    if (field === "status") return statusOrder[sub.status] ?? 9;
+    if (field === "allocation") return Number(sub.allocation_usd || 0);
+    if (field === "equity") return Number(sub.equity_usd || 0);
+    if (field === "pnl") return Number(sub.equity_usd || 0) - Number(sub.allocation_usd || 0);
+    if (field === "drawdown") return Number(sub.max_drawdown_pct || 0);
+    return 0;
+  };
+
+  const sign = dir === "asc" ? 1 : -1;
+  list.sort((a, b) => {
+    const diff = valOf(a) - valOf(b);
+    if (diff !== 0) return diff * sign;
+    return Number(b.created_at || 0) - Number(a.created_at || 0);
+  });
+  return list;
+}
+
+function updateCopySortIndicators() {
+  const { field, dir } = state.copySort || {};
+  document.querySelectorAll(".sort-btn[data-copy-sort]").forEach((btn) => {
+    const isActive = btn.dataset.copySort === field;
+    btn.classList.toggle("active", isActive);
+    const arrow = btn.querySelector(".sort-arrow");
+    if (arrow) {
+      arrow.textContent = isActive ? (dir === "asc" ? "↑" : "↓") : "⇅";
+    }
+  });
+}
+
+function renderCopySubscriptionsTable() {
+  const tbody = $("copy-subs-tbody");
+  if (!state.copySubscriptions || state.copySubscriptions.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" class="hint">暂无模拟跟单交易员。请先在「批量海选工作流」或「单地址深度体检」中点击「+ 模拟跟单」添加交易员。</td></tr>`;
+    $("copy-detail-panel").classList.add("hidden");
+    return;
+  }
+
+  updateCopySortIndicators();
+  const sorted = getSortedCopySubscriptions();
+
+  tbody.innerHTML = sorted
+    .map((sub) => {
+      const pnl = Number(sub.equity_usd) - Number(sub.allocation_usd);
+      const roi = Number(sub.allocation_usd) > 0 ? pnl / Number(sub.allocation_usd) : 0;
+      const avoidTxt = sub.avoid_categories && sub.avoid_categories.length ? sub.avoid_categories.join(",") : "无";
+      const isSelected = state.selectedCopySubId === sub.sub_id;
+      const orderCnt = Number(sub.orders_count ?? 0);
+      const startPauseBtn =
+        sub.status === "active"
+          ? `<button type="button" class="btn btn-secondary btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="paused">暂停</button>
+             <button type="button" class="btn btn-danger btn-sm btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="stopped">停止</button>`
+          : `<button type="button" class="btn btn-primary btn-sm btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="active">启动跟单</button>
+             ${
+               sub.status === "paused"
+                 ? `<button type="button" class="btn btn-danger btn-sm btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="stopped">停止</button>`
+                 : ""
+             }`;
+      const srcBadge =
+        sub.source === "demo"
+          ? `<span class="badge badge-warn">虚拟样例 demo</span>`
+          : `<span class="badge badge-pass">真实链上 live</span>`;
+      const promoteLabel = sub.source === "demo" ? "🚀 同步实盘(仅预演)" : "🚀 同步到实盘";
+      return `
+        <tr data-sub-id="${escapeHtml(sub.sub_id)}" class="${isSelected ? "row-selected" : ""}">
+          <td>
+            <div><strong>${escapeHtml(sub.display_name)}</strong> ${srcBadge}</div>
+            <div class="mono">${escapeHtml(sub.address.slice(0, 14))}...${escapeHtml(sub.address.slice(-4))}</div>
+          </td>
+          <td>${copyStatusBadge(sub.status)}</td>
+          <td>${fmtUsd(sub.allocation_usd)}<br><strong class="mono">净值 ${fmtUsd(sub.equity_usd)}</strong></td>
+          <td class="${pnl >= 0 ? "pos" : "neg"}">${fmtUsd(pnl)} (${fmtPct(roi)})<br><span class="mono">最大回撤 ${fmtPct(sub.max_drawdown_pct)} / 熔断 ${fmtPct(sub.max_drawdown_stop_pct)}</span></td>
+          <td class="mono">仓位≤${sub.max_position_pct}% · 延迟≤${sub.max_delay_seconds}s<br>滑点≤${sub.max_slippage_cents} · 止损${fmtPct(sub.stop_loss_pct)} · 避开:${escapeHtml(avoidTxt)}</td>
+          <td class="mono">每 ${sub.review_interval_hours}h<br>${sub.status === "active" ? fmtDateTime(sub.next_review_at) : "-"}</td>
+          <td>${sub.auto_apply_ai ? `<span class="badge badge-pass">自动生效</span>` : `<span class="badge badge-warn">仅建议</span>`}</td>
+          <td>
+            <div class="row-actions">
+              <button type="button" class="btn btn-secondary btn-copy-view" data-id="${escapeHtml(sub.sub_id)}">明细 (${orderCnt}笔)</button>
+              <button type="button" class="btn btn-live btn-sm btn-copy-promote" data-id="${escapeHtml(sub.sub_id)}">${promoteLabel}</button>
+              ${startPauseBtn}
+              <button type="button" class="btn btn-warning btn-sm btn-copy-review" data-id="${escapeHtml(sub.sub_id)}">立即AI复盘</button>
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join("");
+
+  tbody.querySelectorAll(".btn-copy-view").forEach((b) =>
+    b.addEventListener("click", () => loadCopyDetail(b.dataset.id, true))
+  );
+  tbody.querySelectorAll(".btn-copy-promote").forEach((b) =>
+    b.addEventListener("click", () => {
+      const sub = state.copySubscriptions.find((x) => x.sub_id === b.dataset.id);
+      if (sub) openPromoteLiveModal(sub);
+    })
+  );
+  tbody.querySelectorAll(".btn-copy-status").forEach((b) =>
+    b.addEventListener("click", () => setCopyStatus(b.dataset.id, b.dataset.status))
+  );
+  tbody.querySelectorAll(".btn-copy-review").forEach((b) =>
+    b.addEventListener("click", () => triggerAiReview(b.dataset.id, b))
+  );
+}
+
 async function loadCopyPortfolio() {
   try {
     const data = await apiFetch("/api/copy/overview");
@@ -684,8 +919,9 @@ async function loadCopyPortfolio() {
     const sched = data.scheduler || {};
 
     $("copy-scheduler-detail").textContent =
-      `4h 后台复盘守护：${sched.running ? "运行中" : "已停止"} · 轮询间隔 ${sched.poll_interval_seconds || 30}s · ` +
-      `上次巡检 ${sched.last_tick_at ? fmtTime(sched.last_tick_at) : "刚刚"} · 累计自动复盘 ${sched.total_auto_reviews || 0} 次`;
+      `后台守护：${sched.running ? "运行中" : "已停止"} · 每 60s 自动同步真实链上新单（已镜像 ${sched.total_paper_auto_orders || 0} 笔） · ` +
+      `每 4h 自动 AI 复盘（累计 ${sched.total_auto_reviews || 0} 次） · ` +
+      `上次同步 ${sched.last_paper_sync_at ? fmtTime(sched.last_paper_sync_at) : "刚刚"}`;
 
     $("copy-kpi-grid").innerHTML = `
       <div class="kpi"><div class="kpi-label">活跃 / 暂停 / 已停跟单</div><div class="kpi-val">${s.active_count || 0} / ${s.paused_count || 0} / ${s.stopped_count || 0}</div></div>
@@ -694,67 +930,15 @@ async function loadCopyPortfolio() {
       <div class="kpi"><div class="kpi-label">累计模拟盈亏 / ROI</div><div class="kpi-val ${(s.total_pnl_usd || 0) >= 0 ? "pos" : "neg"}">${fmtUsd(s.total_pnl_usd)} (${fmtPct(s.total_roi)})</div></div>
     `;
 
-    const tbody = $("copy-subs-tbody");
+    renderCopySubscriptionsTable();
     if (state.copySubscriptions.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="8" class="hint">暂无模拟跟单交易员。请先在「批量海选工作流」或「单地址深度体检」中点击「+ 模拟跟单」添加交易员。</td></tr>`;
-      $("copy-detail-panel").classList.add("hidden");
       return;
     }
-
-    tbody.innerHTML = state.copySubscriptions
-      .map((sub) => {
-        const pnl = Number(sub.equity_usd) - Number(sub.allocation_usd);
-        const roi = Number(sub.allocation_usd) > 0 ? pnl / Number(sub.allocation_usd) : 0;
-        const avoidTxt = sub.avoid_categories && sub.avoid_categories.length ? sub.avoid_categories.join(",") : "无";
-        const isSelected = state.selectedCopySubId === sub.sub_id;
-        const orderCnt = Number(sub.orders_count ?? 0);
-        const startPauseBtn =
-          sub.status === "active"
-            ? `<button type="button" class="btn btn-secondary btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="paused">暂停</button>
-               <button type="button" class="btn btn-danger btn-sm btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="stopped">停止</button>`
-            : `<button type="button" class="btn btn-primary btn-sm btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="active">启动跟单</button>
-               ${
-                 sub.status === "paused"
-                   ? `<button type="button" class="btn btn-danger btn-sm btn-copy-status" data-id="${escapeHtml(sub.sub_id)}" data-status="stopped">停止</button>`
-                   : ""
-               }`;
-        return `
-          <tr data-sub-id="${escapeHtml(sub.sub_id)}" class="${isSelected ? "row-selected" : ""}">
-            <td>
-              <div><strong>${escapeHtml(sub.display_name)}</strong> <span class="badge">${escapeHtml(sub.source)}</span></div>
-              <div class="mono">${escapeHtml(sub.address.slice(0, 14))}...${escapeHtml(sub.address.slice(-4))}</div>
-            </td>
-            <td>${copyStatusBadge(sub.status)}</td>
-            <td>${fmtUsd(sub.allocation_usd)}<br><strong class="mono">净值 ${fmtUsd(sub.equity_usd)}</strong></td>
-            <td class="${pnl >= 0 ? "pos" : "neg"}">${fmtUsd(pnl)} (${fmtPct(roi)})<br><span class="mono">最大回撤 ${fmtPct(sub.max_drawdown_pct)} / 熔断 ${fmtPct(sub.max_drawdown_stop_pct)}</span></td>
-            <td class="mono">仓位≤${sub.max_position_pct}% · 延迟≤${sub.max_delay_seconds}s<br>滑点≤${sub.max_slippage_cents} · 止损${fmtPct(sub.stop_loss_pct)} · 避开:${escapeHtml(avoidTxt)}</td>
-            <td class="mono">每 ${sub.review_interval_hours}h<br>${sub.status === "active" ? fmtDateTime(sub.next_review_at) : "-"}</td>
-            <td>${sub.auto_apply_ai ? `<span class="badge badge-pass">自动生效</span>` : `<span class="badge badge-warn">仅建议</span>`}</td>
-            <td>
-              <div class="row-actions">
-                <button type="button" class="btn btn-secondary btn-copy-view" data-id="${escapeHtml(sub.sub_id)}">明细 (${orderCnt}笔)</button>
-                ${startPauseBtn}
-                <button type="button" class="btn btn-warning btn-sm btn-copy-review" data-id="${escapeHtml(sub.sub_id)}">立即AI复盘</button>
-              </div>
-            </td>
-          </tr>`;
-      })
-      .join("");
-
-    tbody.querySelectorAll(".btn-copy-view").forEach((b) =>
-      b.addEventListener("click", () => loadCopyDetail(b.dataset.id, true))
-    );
-    tbody.querySelectorAll(".btn-copy-status").forEach((b) =>
-      b.addEventListener("click", () => setCopyStatus(b.dataset.id, b.dataset.status))
-    );
-    tbody.querySelectorAll(".btn-copy-review").forEach((b) =>
-      b.addEventListener("click", () => triggerAiReview(b.dataset.id, b))
-    );
 
     if (state.selectedCopySubId && state.copySubscriptions.some((x) => x.sub_id === state.selectedCopySubId)) {
       await loadCopyDetail(state.selectedCopySubId, false);
     } else if (state.copySubscriptions.length > 0) {
-      await loadCopyDetail(state.copySubscriptions[0].sub_id, false);
+      await loadCopyDetail(getSortedCopySubscriptions()[0].sub_id, false);
     }
   } catch (err) {
     console.error("Failed loading copy portfolio:", err);
@@ -796,8 +980,8 @@ async function loadCopyDetail(subId, scrollToDetail = false) {
     $("copy-detail-title").textContent = `模拟跟单明细 · ${detail.display_name}`;
     const m = detail.post_copy_metrics || {};
     $("copy-detail-subtitle").textContent =
-      `状态: ${detail.status.toUpperCase()} | 模拟盈亏 ${fmtUsd(m.paper_pnl_usd)} (${fmtPct(m.paper_roi)}) | ` +
-      `总镜像 ${m.total_orders || 0} 笔（已成交 ${m.filled_orders || 0} 笔） · 胜率 ${fmtPct(m.paper_win_rate)} · 平均滑点 ${Number(m.avg_slippage_cents || 0).toFixed(4)}` +
+      `状态: ${detail.status.toUpperCase()} | 未平仓 ${m.open_orders || 0} 笔（占用 ${fmtUsd(m.open_cost_usd || 0)}） · 已平仓 ${m.closed_orders || 0} 笔（跟卖 ${m.closed_sold_orders || 0} / 结算 ${m.closed_settled_orders || 0}） | ` +
+      `累计已实现盈利 ${fmtUsd(m.paper_pnl_usd)} (${fmtPct(m.paper_roi)}) · 平仓胜率 ${fmtPct(m.paper_win_rate)} · 平均滑点 ${Number(m.avg_slippage_cents || 0).toFixed(4)}` +
       (detail.stop_reason ? ` | 原因: ${detail.stop_reason}` : "");
 
     $("btn-detail-start").classList.toggle("hidden", detail.status === "active");
@@ -808,19 +992,32 @@ async function loadCopyDetail(subId, scrollToDetail = false) {
   ordersTbody.innerHTML =
     (detail.orders || [])
       .map(
-        (o) => `
+        (o) => {
+          const isOpen = o.status === "OPEN" || o.position_status === "OPEN";
+          const isClosed = o.status === "CLOSED_SOLD" || o.status === "CLOSED_SETTLED";
+          const isSkipped = String(o.status || "").startsWith("SKIPPED");
+          const priceCell = isClosed
+            ? `买 ${Number(o.sim_fill_price).toFixed(3)} → 平 ${Number(o.exit_price).toFixed(3)}<br><span class="mono">原价 ${Number(o.trader_price).toFixed(3)}</span>`
+            : `${Number(o.trader_price).toFixed(3)} → ${Number(o.sim_fill_price).toFixed(3)}`;
+          const pnlCell = isOpen
+            ? `<span class="mono">持仓中<br>本金 ${fmtUsd(o.notional_usd)}</span>`
+            : isSkipped
+            ? `<span class="mono">-</span>`
+            : `<span class="${Number(o.pnl_usd) >= 0 ? "pos" : "neg"}">${fmtUsd(o.pnl_usd)}</span><br><span class="mono">本金 ${fmtUsd(o.notional_usd)}</span>`;
+          return `
         <tr>
           <td>
             <div>${escapeHtml(o.market_title)}</div>
-            <div class="mono">[${escapeHtml(o.category)}] ${escapeHtml(o.side)} ${escapeHtml(o.outcome)} · ${fmtDateTime(o.trade_ts)}</div>
+            <div class="mono">[${escapeHtml(o.category)}] ${escapeHtml(o.side)} ${escapeHtml(o.outcome)} · ${fmtDateTime(o.trade_ts)}${o.closed_at ? ` → 平仓 ${fmtDateTime(o.closed_at)}` : ""}</div>
           </td>
-          <td class="mono">${Number(o.trader_price).toFixed(3)} → ${Number(o.sim_fill_price).toFixed(3)}</td>
+          <td class="mono">${priceCell}</td>
           <td class="mono">${Number(o.slippage_cents).toFixed(3)}</td>
-          <td>${orderStatusBadge(o.status)}${o.skip_reason ? `<div class="mono">${escapeHtml(o.skip_reason)}</div>` : ""}</td>
-          <td class="${Number(o.pnl_usd) >= 0 ? "pos" : "neg"}">${fmtUsd(o.pnl_usd)}</td>
-        </tr>`
+          <td>${orderStatusBadge(o.status, o.pnl_usd)}${o.skip_reason ? `<div class="mono">${escapeHtml(o.skip_reason)}</div>` : ""}</td>
+          <td>${pnlCell}</td>
+        </tr>`;
+        }
       )
-      .join("") || `<tr><td colspan="5" class="hint">暂无模拟成交记录，可点击上方「同步最新成交」触发镜像。</td></tr>`;
+      .join("") || `<tr><td colspan="5" class="hint">暂无模拟成交记录，后台每 60 秒自动同步或可点击上方「同步最新成交」。</td></tr>`;
 
   const reviewsWrap = $("copy-reviews-list");
   reviewsWrap.innerHTML =
@@ -914,6 +1111,455 @@ async function triggerAiReview(subId, btnEl = null) {
     }
   } catch (err) {
     alert(`AI 复盘失败：${err.message}`);
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prevText;
+    }
+  }
+}
+
+/* ---------- 真实跟单（Live Copy-Trading）与模拟盘一键同比例同步 ---------- */
+function liveModeBadge(mode) {
+  if (mode === "live_clob") {
+    return `<span class="badge badge-reject">LIVE_CLOB 实盘下单</span>`;
+  }
+  return `<span class="badge badge-warn">DRY_RUN 实盘预演</span>`;
+}
+
+function liveOrderStatusBadge(status) {
+  if (status === "LIVE_FILLED") return `<span class="badge badge-pass">实盘已提交</span>`;
+  if (status === "DRY_RUN_FILLED") return `<span class="badge badge-running">预演已成交</span>`;
+  if (status === "STOPPED_OUT") return `<span class="badge badge-warn">触发单笔止损</span>`;
+  if (status === "BLOCKED_BUDGET_CAP") return `<span class="badge badge-reject">总额度硬拦截</span>`;
+  if (status === "BLOCKED_DAILY_CAP") return `<span class="badge badge-reject">日限额拦截</span>`;
+  if (status === "BLOCKED_EXECUTOR_NOT_READY") return `<span class="badge badge-reject">CLOB未配置拦截</span>`;
+  if (status === "SKIPPED_AVOID_CATEGORY") return `<span class="badge badge-reject">黑名单拦截</span>`;
+  if (status === "SKIPPED_SLIPPAGE") return `<span class="badge badge-reject">滑点超限拦截</span>`;
+  return `<span class="badge">${escapeHtml(status)}</span>`;
+}
+
+function openPromoteLiveModal(paperSub) {
+  state.promotingPaperSub = paperSub;
+  const isDemo = paperSub.source === "demo";
+  $("promote-modal-title").textContent = `🚀 一键同步到真实跟单 · ${paperSub.display_name}`;
+  $("pm-paper-sub-id").value = paperSub.sub_id;
+  // 故意清空最大额度输入框并聚焦，强制用户明确输入真实资金硬上限
+  $("pm-budget").value = "";
+  $("pm-daily-ratio").value = 50;
+  const modeSel = $("pm-exec-mode");
+  modeSel.value = "dry_run";
+  const liveOpt = modeSel.querySelector('option[value="live_clob"]');
+  if (liveOpt) {
+    liveOpt.disabled = isDemo;
+    liveOpt.textContent = isDemo
+      ? "live_clob（不可用：虚拟样例 demo 无链上真实成交）"
+      : "live_clob（Polymarket CLOB 真实签名限价下单）";
+  }
+  $("pm-auto-apply").checked = paperSub.auto_apply_ai !== false;
+  $("pm-submit-btn").disabled = false;
+  $("pm-submit-btn").textContent = "确认同步并启动真实跟单";
+  renderPromotePreview();
+  $("promote-live-modal").classList.remove("hidden");
+  setTimeout(() => $("pm-budget").focus(), 50);
+}
+
+function closePromoteLiveModal() {
+  $("promote-live-modal").classList.add("hidden");
+  state.promotingPaperSub = null;
+}
+
+function renderPromotePreview() {
+  const box = $("promote-preview-box");
+  const sub = state.promotingPaperSub;
+  if (!sub) return;
+  const budget = Number($("pm-budget").value);
+  const dailyRatio = Math.max(0.1, Math.min(1.0, Number($("pm-daily-ratio").value || 50) / 100));
+  const paperAlloc = Math.max(1, Number(sub.allocation_usd || 1000));
+  const posPct = Number(sub.max_position_pct || 5);
+  const ddPct = Number(sub.max_drawdown_stop_pct || 0.15);
+  const paperOrder = paperAlloc * (posPct / 100);
+  const paperLossStop = paperAlloc * ddPct;
+
+  if (!Number.isFinite(budget) || budget < 10) {
+    box.innerHTML = `
+      <div><strong>源模拟策略：</strong>${escapeHtml(sub.display_name)} · 模拟分配资金 <strong>${fmtUsd(paperAlloc)}</strong> · 单市场仓位上限 <strong>${posPct}%</strong>（约 ${fmtUsd(paperOrder)}/笔）· 最大回撤熔断 <strong>${fmtPct(ddPct)}</strong></div>
+      <div style="margin-top:6px;color:#fbbf24;">⚠ 请在上方输入「真实最大使用金额额度（至少 $10）」以生成同比例调整方案。</div>
+    `;
+    return;
+  }
+
+  const scaleRatio = budget / paperAlloc;
+  const liveOrder = Math.min(budget, Math.max(1, paperOrder * scaleRatio));
+  const liveDaily = Math.min(budget, Math.max(liveOrder, budget * dailyRatio));
+  const liveLossStop = budget * ddPct;
+  const avoidTxt = sub.avoid_categories && sub.avoid_categories.length ? sub.avoid_categories.join(", ") : "无";
+
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+      <strong>📐 同比例策略换算结果（缩放比例 ${(scaleRatio * 100).toFixed(1)}%）</strong>
+      <span class="badge badge-pass">模拟 ${fmtUsd(paperAlloc)} → 实盘硬顶 ${fmtUsd(budget)}</span>
+    </div>
+    <div class="promote-grid">
+      <div class="promote-stat">
+        <div class="lbl">单笔最大下单金额（同比例 ${posPct}%）</div>
+        <div class="val">${fmtUsd(paperOrder)} → <span class="pos">${fmtUsd(liveOrder)}</span></div>
+      </div>
+      <div class="promote-stat">
+        <div class="lbl">单日最大投入限额（占额度 ${(dailyRatio * 100).toFixed(0)}%）</div>
+        <div class="val">${fmtUsd(liveDaily)} / 24h</div>
+      </div>
+      <div class="promote-stat">
+        <div class="lbl">最大回撤硬熔断线（保持同比例 ${fmtPct(ddPct)}）</div>
+        <div class="val">${fmtUsd(paperLossStop)} → <span class="neg">-${fmtUsd(liveLossStop)}</span></div>
+      </div>
+      <div class="promote-stat">
+        <div class="lbl">1:1 继承的风控规则与复盘周期</div>
+        <div class="val" style="font-size:12px;">延迟≤${sub.max_delay_seconds}s · 滑点≤${sub.max_slippage_cents} · 止损${fmtPct(sub.stop_loss_pct)} · 每${sub.review_interval_hours}h复盘</div>
+      </div>
+    </div>
+    <div class="mono" style="margin-top:6px;">继承避开板块：${escapeHtml(avoidTxt)} · AI 复盘严禁调高您的最大使用额度 ${fmtUsd(budget)}</div>
+  `;
+}
+
+function openLiveEditModal(sub) {
+  $("live-edit-title").textContent = `调整真实跟单额度与参数 · ${sub.display_name}`;
+  $("le-sub-id").value = sub.live_sub_id;
+  $("le-budget").value = sub.max_usage_budget_usd;
+  $("le-daily-cap").value = sub.daily_spend_cap_usd;
+  $("le-exec-mode").value = sub.execution_mode || "dry_run";
+  $("le-max-pos").value = sub.max_position_pct;
+  $("le-delay").value = sub.max_delay_seconds;
+  $("le-slippage").value = sub.max_slippage_cents;
+  $("le-sl").value = sub.stop_loss_pct;
+  $("le-dd").value = sub.max_drawdown_stop_pct;
+  $("le-interval").value = sub.review_interval_hours;
+  $("le-avoid").value = (sub.avoid_categories || []).join(", ");
+  $("le-auto-apply").checked = sub.auto_apply_ai !== false;
+  $("le-submit-btn").disabled = false;
+  $("le-submit-btn").textContent = "保存实盘额度与参数";
+  $("live-edit-modal").classList.remove("hidden");
+}
+
+function closeLiveEditModal() {
+  $("live-edit-modal").classList.add("hidden");
+}
+
+function renderLiveAccountSnapshot(snap) {
+  const walletEl = $("live-account-wallet");
+  const metaEl = $("live-account-meta");
+  const gridEl = $("live-account-grid");
+  if (!walletEl || !metaEl || !gridEl) return;
+
+  const s = snap || {};
+  walletEl.textContent = `${s.wallet_address_masked || "未配置"} · ${s.signature_type || "-"}`;
+  const ttlMin = Math.max(1, Math.round(Number(s.cache_ttl_seconds || 300) / 60));
+  if (s.updated_at && s.available) {
+    const nextTxt = s.next_refresh_at ? ` · 下次自动刷新 ${fmtTime(s.next_refresh_at)}` : "";
+    metaEl.textContent = `缓存更新于 ${fmtDateTime(s.updated_at)}（每 ${ttlMin} 分钟后台自动更新${nextTxt}）`;
+  } else if (s.refreshing) {
+    metaEl.textContent = `正在后台首次拉取账号余额与持仓...（每 ${ttlMin} 分钟缓存）`;
+  } else if (s.error) {
+    metaEl.textContent = `暂未获取到资产缓存：${s.error}`;
+  } else {
+    metaEl.textContent = `等待后台每 ${ttlMin} 分钟缓存更新...`;
+  }
+
+  const fmtOptUsd = (v) => (v === null || v === undefined ? "-" : fmtUsd(v));
+  gridEl.innerHTML = `
+    <div class="kpi">
+      <div class="kpi-label">可用 USDC 余额 (Cash)</div>
+      <div class="kpi-val pos">${fmtOptUsd(s.cash_usd)}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">当前持仓价值 (Positions)</div>
+      <div class="kpi-val" style="color:#60a5fa;">${fmtOptUsd(s.position_value_usd)}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">账号总资产 (余额 + 持仓)</div>
+      <div class="kpi-val">${fmtOptUsd(s.total_equity_usd)}</div>
+    </div>
+  `;
+}
+
+async function loadLivePortfolio() {
+  try {
+    const data = await apiFetch("/api/live/overview");
+    state.liveSubscriptions = data.subscriptions || [];
+    const s = data.summary || {};
+    const exec = data.executor || {};
+    const sched = data.scheduler || {};
+    renderLiveAccountSnapshot(data.account_snapshot || {});
+
+    $("live-scheduler-detail").textContent =
+      `后台实盘守护：${sched.running ? "运行中" : "已停止"} · 每 ${sched.poll_interval_seconds || 30}s 自动同步新成交（已处理 ${sched.total_live_auto_orders || 0} 笔） · ` +
+      `每 4h 自动 AI 复盘（累计 ${sched.total_live_auto_reviews || 0} 次） · ` +
+      `上次同步 ${sched.last_live_sync_at ? fmtTime(sched.last_live_sync_at) : "刚刚"}`;
+
+    const banner = $("live-executor-banner");
+    if (exec.ready_for_live_clob) {
+      banner.className = "live-banner live-ready";
+      banner.innerHTML = `✅ <strong>Polymarket CLOB 实盘执行器已就绪</strong> · Host: <span class="mono">${escapeHtml(exec.clob_host)}</span> · Funder: <span class="mono">${escapeHtml(exec.funder_address_masked)}</span> · 支持 <code>dry_run</code> 预演与 <code>live_clob</code> 真实签名限价下单`;
+    } else {
+      banner.className = "live-banner";
+      banner.innerHTML = `🛡 <strong>安全保护状态（当前仅允许 dry_run 实盘风控预演）</strong>：${escapeHtml((exec.missing_requirements || []).join("；"))}。预演模式同样执行真实额度硬顶、日限额与 4h AI 复盘。`;
+    }
+
+    $("live-kpi-grid").innerHTML = `
+      <div class="kpi"><div class="kpi-label">活跃 / 暂停 / 已停实盘</div><div class="kpi-val">${s.active_count || 0} / ${s.paused_count || 0} / ${s.stopped_count || 0}</div></div>
+      <div class="kpi"><div class="kpi-label">总最大使用额度上限</div><div class="kpi-val">${fmtUsd(s.total_budget_usd)}</div></div>
+      <div class="kpi"><div class="kpi-label">已使用额度 / 剩余可用</div><div class="kpi-val">${fmtUsd(s.total_spent_usd)} / <span class="pos">${fmtUsd(s.total_remaining_usd)}</span></div></div>
+      <div class="kpi"><div class="kpi-label">实盘累计盈亏 / ROI</div><div class="kpi-val ${(s.total_pnl_usd || 0) >= 0 ? "pos" : "neg"}">${fmtUsd(s.total_pnl_usd)} (${fmtPct(s.total_roi)})</div></div>
+    `;
+
+    const tbody = $("live-subs-tbody");
+    if (state.liveSubscriptions.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="hint">暂无真实跟单交易员。请前往「智能模拟跟单」页面，点击某位表现优秀的交易员右侧「🚀 同步到实盘」，设置最大使用金额额度后即可同比例同步过来。</td></tr>`;
+      $("live-detail-panel").classList.add("hidden");
+      return;
+    }
+
+    tbody.innerHTML = state.liveSubscriptions
+      .map((sub) => {
+        const pnl = Number(sub.realized_pnl_usd || 0);
+        const roi = Number(sub.max_usage_budget_usd) > 0 ? pnl / Number(sub.max_usage_budget_usd) : 0;
+        const utilPct = Math.min(100, Math.round(Number(sub.budget_utilization_pct || 0) * 100));
+        const avoidTxt = sub.avoid_categories && sub.avoid_categories.length ? sub.avoid_categories.join(",") : "无";
+        const isSelected = state.selectedLiveSubId === sub.live_sub_id;
+        const orderCnt = Number(sub.orders_count ?? 0);
+        const scaleBadge = sub.source_paper_sub_id
+          ? `<span class="badge badge-pass">来自模拟盘 · 同比例 ${(Number(sub.scale_ratio) * 100).toFixed(1)}%</span>`
+          : `<span class="badge">直接入池</span>`;
+        const statusBtns =
+          sub.status === "active"
+            ? `<button type="button" class="btn btn-secondary btn-live-status" data-id="${escapeHtml(sub.live_sub_id)}" data-status="paused">暂停</button>
+               <button type="button" class="btn btn-danger btn-sm btn-live-status" data-id="${escapeHtml(sub.live_sub_id)}" data-status="stopped">停止</button>`
+            : `<button type="button" class="btn btn-primary btn-sm btn-live-status" data-id="${escapeHtml(sub.live_sub_id)}" data-status="active">启动</button>
+               ${
+                 sub.status === "paused"
+                   ? `<button type="button" class="btn btn-danger btn-sm btn-live-status" data-id="${escapeHtml(sub.live_sub_id)}" data-status="stopped">停止</button>`
+                   : ""
+               }`;
+        return `
+          <tr data-live-sub-id="${escapeHtml(sub.live_sub_id)}" class="${isSelected ? "row-selected" : ""}">
+            <td>
+              <div><strong>${escapeHtml(sub.display_name)}</strong> ${scaleBadge}</div>
+              <div class="mono">${escapeHtml(sub.address.slice(0, 14))}...${escapeHtml(sub.address.slice(-4))}</div>
+            </td>
+            <td>
+              <div>${liveModeBadge(sub.execution_mode)}</div>
+              <div style="margin-top:4px;">${copyStatusBadge(sub.status)}</div>
+            </td>
+            <td>
+              <div><strong>${fmtUsd(sub.spent_usd)} / ${fmtUsd(sub.max_usage_budget_usd)}</strong> (${utilPct}%)</div>
+              <div class="budget-bar"><div class="budget-fill ${utilPct >= 80 ? "warn" : ""}" style="width:${utilPct}%"></div></div>
+              <div class="mono">剩余 ${fmtUsd(sub.remaining_budget_usd)} · 今日 ${fmtUsd(sub.daily_spent_usd || 0)}/${fmtUsd(sub.daily_spend_cap_usd)}</div>
+            </td>
+            <td class="${pnl >= 0 ? "pos" : "neg"}">
+              ${fmtUsd(pnl)} (${fmtPct(roi)})<br>
+              <span class="mono">回撤 ${fmtPct(sub.max_drawdown_pct)} / 熔断 ${fmtPct(sub.max_drawdown_stop_pct)}</span>
+            </td>
+            <td class="mono">
+              单笔≤${fmtUsd(sub.max_order_usd)} (${sub.max_position_pct}%)<br>
+              延迟≤${sub.max_delay_seconds}s · 滑点≤${sub.max_slippage_cents}<br>
+              止损${fmtPct(sub.stop_loss_pct)} · 避开:${escapeHtml(avoidTxt)}
+            </td>
+            <td class="mono">
+              每 ${sub.review_interval_hours}h<br>
+              ${sub.status === "active" ? fmtDateTime(sub.next_review_at) : "-"}<br>
+              ${sub.auto_apply_ai ? `<span class="badge badge-pass">AI自动风控</span>` : `<span class="badge badge-warn">仅建议</span>`}
+            </td>
+            <td>
+              <div class="row-actions">
+                <button type="button" class="btn btn-secondary btn-live-view" data-id="${escapeHtml(sub.live_sub_id)}">明细 (${orderCnt}笔)</button>
+                <button type="button" class="btn btn-secondary btn-live-edit" data-id="${escapeHtml(sub.live_sub_id)}">调额度</button>
+                ${statusBtns}
+                <button type="button" class="btn btn-warning btn-sm btn-live-review" data-id="${escapeHtml(sub.live_sub_id)}">立即AI复盘</button>
+              </div>
+            </td>
+          </tr>`;
+      })
+      .join("");
+
+    tbody.querySelectorAll(".btn-live-view").forEach((b) =>
+      b.addEventListener("click", () => loadLiveDetail(b.dataset.id, true))
+    );
+    tbody.querySelectorAll(".btn-live-edit").forEach((b) =>
+      b.addEventListener("click", () => {
+        const sub = state.liveSubscriptions.find((x) => x.live_sub_id === b.dataset.id);
+        if (sub) openLiveEditModal(sub);
+      })
+    );
+    tbody.querySelectorAll(".btn-live-status").forEach((b) =>
+      b.addEventListener("click", () => setLiveStatus(b.dataset.id, b.dataset.status))
+    );
+    tbody.querySelectorAll(".btn-live-review").forEach((b) =>
+      b.addEventListener("click", () => triggerLiveAiReview(b.dataset.id, b))
+    );
+
+    if (state.selectedLiveSubId && state.liveSubscriptions.some((x) => x.live_sub_id === state.selectedLiveSubId)) {
+      await loadLiveDetail(state.selectedLiveSubId, false);
+    } else if (state.liveSubscriptions.length > 0) {
+      await loadLiveDetail(state.liveSubscriptions[0].live_sub_id, false);
+    }
+  } catch (err) {
+    console.error("Failed loading live portfolio:", err);
+  }
+}
+
+async function setLiveStatus(liveSubId, nextStatus) {
+  const reasonMap = {
+    active: "",
+    paused: "用户手动暂停真实跟单",
+    stopped: "用户手动停止真实跟单",
+  };
+  try {
+    await apiFetch(`/api/live/subscriptions/${encodeURIComponent(liveSubId)}/params`, {
+      method: "POST",
+      body: JSON.stringify({
+        status: nextStatus,
+        stop_reason: reasonMap[nextStatus] ?? "",
+      }),
+    });
+    state.selectedLiveSubId = liveSubId;
+    await loadLivePortfolio();
+    loadHealth();
+  } catch (err) {
+    alert(`实盘状态更新失败：${err.message}`);
+  }
+}
+
+async function loadLiveDetail(liveSubId, scrollToDetail = false) {
+  try {
+    state.selectedLiveSubId = liveSubId;
+    document.querySelectorAll("#live-subs-tbody tr[data-live-sub-id]").forEach((tr) => {
+      tr.classList.toggle("row-selected", tr.dataset.liveSubId === liveSubId);
+    });
+
+    const detail = await apiFetch(`/api/live/subscriptions/${encodeURIComponent(liveSubId)}`);
+    const panel = $("live-detail-panel");
+    panel.classList.remove("hidden");
+    $("live-detail-title").textContent = `真实跟单明细 · ${detail.display_name} (${detail.execution_mode})`;
+    const m = detail.post_metrics || {};
+    $("live-detail-subtitle").textContent =
+      `状态: ${detail.status.toUpperCase()} | 额度 ${fmtUsd(detail.spent_usd)} / ${fmtUsd(detail.max_usage_budget_usd)}（剩余 ${fmtUsd(detail.remaining_budget_usd)}） | ` +
+      `单笔上限 ${fmtUsd(detail.max_order_usd)} | 实盘盈亏 ${fmtUsd(m.realized_pnl_usd)} (${fmtPct(m.live_roi)}) | 订单 ${m.total_orders || 0} 笔（成交 ${m.filled_orders || 0} / 额度拦截 ${m.blocked_budget_count || 0}）` +
+      (detail.stop_reason ? ` | 原因: ${detail.stop_reason}` : "");
+
+    $("btn-live-detail-start").classList.toggle("hidden", detail.status === "active");
+    $("btn-live-detail-pause").classList.toggle("hidden", detail.status !== "active");
+    $("btn-live-detail-stop").classList.toggle("hidden", detail.status === "stopped");
+
+    const ordersTbody = $("live-orders-tbody");
+    ordersTbody.innerHTML =
+      (detail.orders || [])
+        .map(
+          (o) => `
+          <tr>
+            <td>
+              <div>${escapeHtml(o.market_title)}</div>
+              <div class="mono">[${escapeHtml(o.category)}] ${escapeHtml(o.side)} ${escapeHtml(o.outcome)} · ${fmtDateTime(o.trade_ts)}</div>
+            </td>
+            <td class="mono">${Number(o.trader_price).toFixed(3)} → ${Number(o.limit_price).toFixed(3)}<br>滑点 ${Number(o.slippage_cents).toFixed(3)}</td>
+            <td class="mono"><strong>${fmtUsd(o.notional_usd)}</strong><br>${escapeHtml(o.execution_mode)}</td>
+            <td>${liveOrderStatusBadge(o.status)}${o.exchange_order_id ? `<div class="mono">ID: ${escapeHtml(o.exchange_order_id)}</div>` : ""}${o.skip_reason ? `<div class="mono">${escapeHtml(o.skip_reason)}</div>` : ""}</td>
+            <td class="${Number(o.pnl_usd) >= 0 ? "pos" : "neg"}">${fmtUsd(o.pnl_usd)}</td>
+          </tr>`
+        )
+        .join("") || `<tr><td colspan="5" class="hint">暂无实盘订单记录。点击「立即同步信号」或等待新成交触发。</td></tr>`;
+
+    const reviewsWrap = $("live-reviews-list");
+    reviewsWrap.innerHTML =
+      (detail.reviews || [])
+        .map((r) => {
+          const diffLines = Object.keys(r.recommended_params || {})
+            .map((k) => {
+              const b = JSON.stringify((r.before_params || {})[k]);
+              const a = JSON.stringify((r.recommended_params || {})[k]);
+              return b !== a ? `${k}: ${b} -> ${a}` : null;
+            })
+            .filter(Boolean);
+          return `
+            <div class="review-item">
+              <div class="review-head">
+                <div>${aiActionBadge(r.action)} <span class="badge">${r.trigger_type === "scheduled_4h" ? "4h 自动实盘巡检" : "手动实盘复盘"}</span></div>
+                <span class="mono">${fmtDateTime(r.created_at)} · ${escapeHtml(r.model || "-")}</span>
+              </div>
+              <p style="margin:6px 0;font-size:13px;">${escapeHtml(r.summary)}</p>
+              ${
+                r.drift_signals && r.drift_signals.length
+                  ? `<ul style="margin:6px 0;padding-left:18px;font-size:12px;color:#cbd5e1;">${r.drift_signals.map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>`
+                  : ""
+              }
+              ${
+                diffLines.length
+                  ? `<div class="param-diff"><strong>建议实盘参数调整：</strong><br>${diffLines.map(escapeHtml).join("<br>")}</div>`
+                  : ""
+              }
+              <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;">
+                <span class="mono">${r.applied ? "✓ 已自动/人工生效" : "⏳ 尚未生效（待人工采纳）"}</span>
+                ${
+                  !r.applied && r.action !== "KEEP"
+                    ? `<button class="btn btn-live btn-sm btn-apply-live-review" data-sub="${escapeHtml(detail.live_sub_id)}" data-rid="${r.id}">一键采纳实盘建议</button>`
+                    : ""
+                }
+              </div>
+            </div>`;
+        })
+        .join("") || `<p class="hint">尚无 4 小时实盘 AI 复盘记录。系统将在到期自动执行，或可点击「立即执行 4h AI 复盘」体验。</p>`;
+
+    reviewsWrap.querySelectorAll(".btn-apply-live-review").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        try {
+          await apiFetch(`/api/live/subscriptions/${encodeURIComponent(btn.dataset.sub)}/reviews/${btn.dataset.rid}/apply`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          await loadLivePortfolio();
+          loadHealth();
+        } catch (err) {
+          alert(`采纳实盘建议失败：${err.message}`);
+        }
+      });
+    });
+
+    if (scrollToDetail) {
+      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      const card = panel.querySelector(".card");
+      if (card) {
+        card.classList.remove("panel-flash");
+        void card.offsetWidth;
+        card.classList.add("panel-flash");
+      }
+    }
+  } catch (err) {
+    console.error("loadLiveDetail failed:", err);
+    alert(`加载实盘明细失败：${err.message}`);
+  }
+}
+
+async function triggerLiveAiReview(liveSubId, btnEl = null) {
+  const prevText = btnEl ? btnEl.textContent : "";
+  try {
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = "DeepSeek 实盘复盘中...";
+    }
+    const res = await apiFetch(`/api/live/subscriptions/${encodeURIComponent(liveSubId)}/review`, {
+      method: "POST",
+      body: JSON.stringify({
+        use_deepseek: $("batch-use-deepseek").checked,
+        sync_before_review: false,
+      }),
+    });
+    await loadLivePortfolio();
+    await loadLiveDetail(liveSubId);
+    loadHealth();
+    if (res.decision) {
+      alert(`实盘 AI 复盘完成！\n决策：${res.decision.action}\n说明：${res.decision.summary}`);
+    }
+  } catch (err) {
+    alert(`实盘 AI 复盘失败：${err.message}`);
   } finally {
     if (btnEl) {
       btnEl.disabled = false;
@@ -1464,13 +2110,27 @@ document.addEventListener("DOMContentLoaded", () => {
     $("custom-addresses-wrap").classList.toggle("hidden", e.target.value !== "custom_addresses");
   });
 
+  $("batch-seed-select").addEventListener("change", (e) => {
+    $("batch-seed-address").value = e.target.value || "";
+  });
+
+  $("batch-seed-address").addEventListener("input", () => {
+    const val = $("batch-seed-address").value.trim().toLowerCase();
+    const sel = $("batch-seed-select");
+    if (sel && !Array.from(sel.options).some((o) => o.value.toLowerCase() === val)) {
+      sel.value = "";
+    }
+  });
+
   $("batch-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const source = $("batch-source").value;
+    const similarSeed = ($("batch-seed-address").value || $("batch-seed-select").value || "").trim();
     const payload = {
       user_goal: $("user-goal").value.trim(),
       source,
-      candidate_limit: Number($("batch-limit").value || 6),
+      similar_to_address: similarSeed,
+      candidate_limit: Number($("batch-limit").value || 10),
       sim_delay_seconds: Number($("batch-delay").value || 60),
       capital_usd: Number($("batch-capital").value || 5000),
       use_deepseek: $("batch-use-deepseek").checked,
@@ -1486,6 +2146,7 @@ document.addEventListener("DOMContentLoaded", () => {
       $("sse-log").innerHTML = "";
       $("comparison-panel").classList.add("hidden");
       $("hitl-banner").classList.add("hidden");
+      renderSeedProfileCard(null);
       state.activeBatchCards = [];
       renderCandidatesTable([]);
 
@@ -1632,6 +2293,14 @@ document.addEventListener("DOMContentLoaded", () => {
   $("btn-single-enroll").addEventListener("click", () => {
     if (state.activeSingleReport) openEnrollModalFromReport(state.activeSingleReport);
   });
+  $("btn-single-find-similar").addEventListener("click", () => {
+    if (state.activeSingleReport) {
+      jumpToSimilarSearch(
+        state.activeSingleReport.address,
+        state.activeSingleReport.display_name || state.activeSingleReport.address.slice(0, 12)
+      );
+    }
+  });
   $("copy-modal-close").addEventListener("click", closeCopyModal);
   $("copy-modal-backdrop").addEventListener("click", closeCopyModal);
 
@@ -1695,11 +2364,25 @@ document.addEventListener("DOMContentLoaded", () => {
     loadHealth();
   });
 
+  document.querySelectorAll(".sort-btn[data-copy-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const field = btn.dataset.copySort;
+      if (state.copySort.field === field) {
+        state.copySort.dir = state.copySort.dir === "desc" ? "asc" : "desc";
+      } else {
+        state.copySort.field = field;
+        // 状态默认活跃在前（asc），金额/净值/盈亏/回撤默认从高到低（desc）
+        state.copySort.dir = field === "status" ? "asc" : "desc";
+      }
+      renderCopySubscriptionsTable();
+    });
+  });
+
   $("btn-detail-sync").addEventListener("click", async () => {
     if (!state.selectedCopySubId) return;
     try {
       $("btn-detail-sync").disabled = true;
-      const scenario = $("copy-demo-scenario").value;
+      const scenario = $("copy-demo-scenario") ? $("copy-demo-scenario").value : "normal";
       await apiFetch(`/api/copy/subscriptions/${encodeURIComponent(state.selectedCopySubId)}/sync`, {
         method: "POST",
         body: JSON.stringify({ scenario }),
@@ -1714,6 +2397,178 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("btn-detail-review").addEventListener("click", () => {
     if (state.selectedCopySubId) triggerAiReview(state.selectedCopySubId, $("btn-detail-review"));
+  });
+
+  $("btn-detail-promote").addEventListener("click", () => {
+    const sub = state.copySubscriptions.find((x) => x.sub_id === state.selectedCopySubId);
+    if (sub) openPromoteLiveModal(sub);
+  });
+
+  /* --- 真实跟单（Live Copy-Trading）与一键同比例同步事件 --- */
+  $("promote-modal-close").addEventListener("click", closePromoteLiveModal);
+  $("promote-modal-backdrop").addEventListener("click", closePromoteLiveModal);
+  $("pm-budget").addEventListener("input", renderPromotePreview);
+  $("pm-daily-ratio").addEventListener("input", renderPromotePreview);
+
+  $("promote-live-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const paperSubId = $("pm-paper-sub-id").value;
+    const budget = Number($("pm-budget").value);
+    if (!paperSubId || !Number.isFinite(budget) || budget < 10) {
+      alert("必须设置合法的最大使用金额额度（至少 $10 USD）才能同步到真实跟单。");
+      return;
+    }
+    const dailyRatio = Math.max(0.1, Math.min(1.0, Number($("pm-daily-ratio").value || 50) / 100));
+    const execMode = $("pm-exec-mode").value;
+    if (execMode === "live_clob") {
+      const ok = confirm(`确认开启真实链上下单（live_clob）？\n累计最大使用金额将被硬限制在 ${fmtUsd(budget)} 以内。`);
+      if (!ok) return;
+    }
+    const btn = $("pm-submit-btn");
+    const origTxt = btn.textContent;
+    try {
+      btn.disabled = true;
+      btn.textContent = "正在同比例同步至真实跟单...";
+      const created = await apiFetch("/api/live/promote", {
+        method: "POST",
+        body: JSON.stringify({
+          paper_sub_id: paperSubId,
+          max_usage_budget_usd: budget,
+          daily_cap_ratio: dailyRatio,
+          execution_mode: execMode,
+          auto_apply_ai: $("pm-auto-apply").checked,
+        }),
+      });
+      closePromoteLiveModal();
+      state.selectedLiveSubId = created.live_sub_id;
+      switchTab("live");
+      loadHealth();
+      setTimeout(() => {
+        if (document.querySelector("#tab-live.active")) {
+          loadLivePortfolio();
+        }
+      }, 3000);
+    } catch (err) {
+      alert(`同步到真实跟单失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origTxt;
+    }
+  });
+
+  $("btn-refresh-live").addEventListener("click", () => {
+    loadLivePortfolio();
+    loadHealth();
+  });
+
+  $("btn-refresh-live-account").addEventListener("click", async () => {
+    const btn = $("btn-refresh-live-account");
+    const orig = btn.textContent;
+    try {
+      btn.disabled = true;
+      btn.textContent = "刷新中...";
+      const snap = await apiFetch("/api/live/account/refresh", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      renderLiveAccountSnapshot(snap);
+    } catch (err) {
+      alert(`刷新账号余额失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+
+  $("btn-live-kill-switch").addEventListener("click", async () => {
+    if (!confirm("🚨 确认触发全局一键紧急止停？\n将立即暂停全部活跃的真实跟单订阅，停止后续下单！")) return;
+    try {
+      const res = await apiFetch("/api/live/emergency-stop", {
+        method: "POST",
+        body: JSON.stringify({ reason: "用户在界面触发全局一键紧急止停（Kill Switch）" }),
+      });
+      alert(`全局紧急止停已执行：共暂停 ${res.paused_count} 个活跃真实跟单。`);
+      await loadLivePortfolio();
+      loadHealth();
+    } catch (err) {
+      alert(`紧急止停失败：${err.message}`);
+    }
+  });
+
+  $("btn-live-detail-sync").addEventListener("click", async () => {
+    if (!state.selectedLiveSubId) return;
+    const btn = $("btn-live-detail-sync");
+    try {
+      btn.disabled = true;
+      btn.textContent = "正在同步...";
+      await apiFetch(`/api/live/subscriptions/${encodeURIComponent(state.selectedLiveSubId)}/sync`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      await loadLivePortfolio();
+    } catch (err) {
+      alert(`实盘同步失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "立即同步信号";
+    }
+  });
+
+  $("btn-live-detail-review").addEventListener("click", () => {
+    if (state.selectedLiveSubId) triggerLiveAiReview(state.selectedLiveSubId, $("btn-live-detail-review"));
+  });
+
+  $("btn-live-detail-edit").addEventListener("click", () => {
+    const sub = state.liveSubscriptions.find((x) => x.live_sub_id === state.selectedLiveSubId);
+    if (sub) openLiveEditModal(sub);
+  });
+
+  $("btn-live-detail-start").addEventListener("click", () => {
+    if (state.selectedLiveSubId) setLiveStatus(state.selectedLiveSubId, "active");
+  });
+  $("btn-live-detail-pause").addEventListener("click", () => {
+    if (state.selectedLiveSubId) setLiveStatus(state.selectedLiveSubId, "paused");
+  });
+  $("btn-live-detail-stop").addEventListener("click", () => {
+    if (state.selectedLiveSubId) setLiveStatus(state.selectedLiveSubId, "stopped");
+  });
+
+  $("live-edit-close").addEventListener("click", closeLiveEditModal);
+  $("live-edit-backdrop").addEventListener("click", closeLiveEditModal);
+
+  $("live-edit-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const liveSubId = $("le-sub-id").value;
+    const btn = $("le-submit-btn");
+    const orig = btn.textContent;
+    try {
+      btn.disabled = true;
+      btn.textContent = "正在保存...";
+      await apiFetch(`/api/live/subscriptions/${encodeURIComponent(liveSubId)}/params`, {
+        method: "POST",
+        body: JSON.stringify({
+          max_usage_budget_usd: Number($("le-budget").value),
+          daily_spend_cap_usd: Number($("le-daily-cap").value),
+          execution_mode: $("le-exec-mode").value,
+          max_position_pct: Number($("le-max-pos").value),
+          max_delay_seconds: Number($("le-delay").value),
+          max_slippage_cents: Number($("le-slippage").value),
+          stop_loss_pct: Number($("le-sl").value),
+          max_drawdown_stop_pct: Number($("le-dd").value),
+          review_interval_hours: Number($("le-interval").value),
+          avoid_categories: $("le-avoid").value.split(",").map((s) => s.trim()).filter(Boolean),
+          auto_apply_ai: $("le-auto-apply").checked,
+        }),
+      });
+      closeLiveEditModal();
+      await loadLivePortfolio();
+      loadHealth();
+    } catch (err) {
+      alert(`保存实盘参数失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
   });
 
   $("btn-detail-edit").addEventListener("click", () => {

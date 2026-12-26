@@ -154,6 +154,9 @@ CREATE TABLE IF NOT EXISTS copy_orders (
     shares REAL NOT NULL,
     notional_usd REAL NOT NULL,
     status TEXT NOT NULL,
+    position_status TEXT NOT NULL DEFAULT 'CLOSED',
+    exit_price REAL NOT NULL DEFAULT 0.0,
+    closed_at INTEGER NOT NULL DEFAULT 0,
     skip_reason TEXT NOT NULL DEFAULT '',
     pnl_usd REAL NOT NULL DEFAULT 0.0,
     trade_ts INTEGER NOT NULL,
@@ -268,6 +271,95 @@ CREATE TABLE IF NOT EXISTS harness_runs (
 
 CREATE INDEX IF NOT EXISTS idx_harness_runs_created
     ON harness_runs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS live_copy_subscriptions (
+    live_sub_id TEXT PRIMARY KEY,
+    address TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    source_paper_sub_id TEXT NOT NULL DEFAULT '',
+    paper_allocation_usd REAL NOT NULL DEFAULT 0.0,
+    scale_ratio REAL NOT NULL DEFAULT 1.0,
+    execution_mode TEXT NOT NULL DEFAULT 'dry_run',
+    status TEXT NOT NULL DEFAULT 'active',
+    max_usage_budget_usd REAL NOT NULL,
+    spent_usd REAL NOT NULL DEFAULT 0.0,
+    daily_spend_cap_usd REAL NOT NULL,
+    max_order_usd REAL NOT NULL,
+    max_position_pct REAL NOT NULL,
+    max_delay_seconds INTEGER NOT NULL,
+    max_slippage_cents REAL NOT NULL,
+    stop_loss_pct REAL NOT NULL,
+    max_drawdown_stop_pct REAL NOT NULL,
+    avoid_categories_json TEXT NOT NULL DEFAULT '[]',
+    auto_apply_ai INTEGER NOT NULL DEFAULT 1,
+    review_interval_hours REAL NOT NULL DEFAULT 4.0,
+    baseline_metrics_json TEXT NOT NULL DEFAULT '{}',
+    equity_usd REAL NOT NULL,
+    realized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+    peak_equity_usd REAL NOT NULL,
+    max_drawdown_pct REAL NOT NULL DEFAULT 0.0,
+    sync_step_count INTEGER NOT NULL DEFAULT 0,
+    last_synced_ts INTEGER NOT NULL DEFAULT 0,
+    last_review_at INTEGER NOT NULL DEFAULT 0,
+    next_review_at INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_live_subs_status_next_review
+    ON live_copy_subscriptions (status, next_review_at ASC);
+
+CREATE TABLE IF NOT EXISTS live_copy_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    live_sub_id TEXT NOT NULL,
+    source_trade_id TEXT NOT NULL,
+    condition_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL DEFAULT '',
+    market_title TEXT NOT NULL,
+    category TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    side TEXT NOT NULL,
+    trader_price REAL NOT NULL,
+    limit_price REAL NOT NULL,
+    slippage_cents REAL NOT NULL,
+    shares REAL NOT NULL,
+    notional_usd REAL NOT NULL,
+    execution_mode TEXT NOT NULL DEFAULT 'dry_run',
+    exchange_order_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    position_status TEXT NOT NULL DEFAULT 'CLOSED',
+    exit_price REAL NOT NULL DEFAULT 0.0,
+    closed_at INTEGER NOT NULL DEFAULT 0,
+    skip_reason TEXT NOT NULL DEFAULT '',
+    pnl_usd REAL NOT NULL DEFAULT 0.0,
+    trade_ts INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(live_sub_id, source_trade_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_live_orders_sub_ts
+    ON live_copy_orders (live_sub_id, trade_ts DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS live_copy_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    live_sub_id TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    action TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    drift_signals_json TEXT NOT NULL DEFAULT '[]',
+    before_params_json TEXT NOT NULL DEFAULT '{}',
+    recommended_params_json TEXT NOT NULL DEFAULT '{}',
+    after_params_json TEXT NOT NULL DEFAULT '{}',
+    applied INTEGER NOT NULL DEFAULT 0,
+    model TEXT NOT NULL DEFAULT '',
+    token_usage_json TEXT NOT NULL DEFAULT '{}',
+    metrics_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_live_reviews_sub_created
+    ON live_copy_reviews (live_sub_id, created_at DESC, id DESC);
 """
 
 
@@ -308,6 +400,33 @@ class SQLiteStore:
                 conn.execute("ALTER TABLE llm_traces ADD COLUMN cache_miss_tokens INTEGER DEFAULT 0")
             if "reasoning_chars" not in cols:
                 conn.execute("ALTER TABLE llm_traces ADD COLUMN reasoning_chars INTEGER DEFAULT 0")
+            # 幂等升级旧库 copy_orders 表，增加未平仓/已平仓生命周期字段
+            co_cols = {r["name"] for r in conn.execute("PRAGMA table_info(copy_orders)").fetchall()}
+            if "position_status" not in co_cols:
+                conn.execute("ALTER TABLE copy_orders ADD COLUMN position_status TEXT NOT NULL DEFAULT 'CLOSED'")
+            if "exit_price" not in co_cols:
+                conn.execute("ALTER TABLE copy_orders ADD COLUMN exit_price REAL NOT NULL DEFAULT 0.0")
+            if "closed_at" not in co_cols:
+                conn.execute("ALTER TABLE copy_orders ADD COLUMN closed_at INTEGER NOT NULL DEFAULT 0")
+            # 将历史被风控拦截的订单统一标记为 SKIPPED，避免混入已平仓统计
+            conn.execute(
+                """
+                UPDATE copy_orders
+                SET position_status = 'SKIPPED'
+                WHERE status LIKE 'SKIPPED%' AND position_status != 'SKIPPED'
+                """
+            )
+            # 将真实交易员模拟盘中尚未真正平仓/结算的历史快照单（status='FILLED' 且 exit_price=0）纠正为未平仓 OPEN
+            conn.execute(
+                """
+                UPDATE copy_orders
+                SET status = 'OPEN', position_status = 'OPEN', pnl_usd = 0.0
+                WHERE status = 'FILLED'
+                  AND exit_price = 0.0
+                  AND closed_at = 0
+                  AND sub_id IN (SELECT sub_id FROM copy_subscriptions WHERE source = 'live')
+                """
+            )
             # 尝试初始化 SQLite 原生 FTS5 虚拟表（用于零依赖 BM25 记忆检索）
             try:
                 conn.execute(
@@ -1081,7 +1200,7 @@ class SQLiteStore:
         return self.get_copy_subscription(sub_id)
 
     def insert_copy_order(self, order: dict[str, Any]) -> bool:
-        """幂等插入一条模拟跟单成交或拦截记录（按 `sub_id + source_trade_id` 去重）。
+        """幂等插入一条模拟跟单开仓、平仓或拦截记录（按 `sub_id + source_trade_id` 去重）。
 
         Args:
             order: 模拟跟单订单字段字典。
@@ -1089,12 +1208,18 @@ class SQLiteStore:
         Returns:
             成功新插入返回 `True`，重复忽略返回 `False`。
         """
+        st = str(order["status"])
+        pos_status = str(
+            order.get("position_status")
+            or ("OPEN" if st == "OPEN" else "SKIPPED" if st.startswith("SKIPPED") else "CLOSED")
+        )
         sql = """
         INSERT OR IGNORE INTO copy_orders (
             sub_id, source_trade_id, condition_id, market_title, category,
             outcome, side, trader_price, sim_fill_price, slippage_cents,
-            shares, notional_usd, status, skip_reason, pnl_usd, trade_ts, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            shares, notional_usd, status, position_status, exit_price, closed_at,
+            skip_reason, pnl_usd, trade_ts, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         with self._connect() as conn:
             cur = conn.execute(
@@ -1112,12 +1237,66 @@ class SQLiteStore:
                     float(order.get("slippage_cents", 0.0)),
                     float(order.get("shares", 0.0)),
                     float(order.get("notional_usd", 0.0)),
-                    order["status"],
+                    st,
+                    pos_status,
+                    float(order.get("exit_price", 0.0)),
+                    int(order.get("closed_at", 0)),
                     order.get("skip_reason", ""),
                     float(order.get("pnl_usd", 0.0)),
                     int(order["trade_ts"]),
                     int(time.time()),
                 ),
+            )
+            return cur.rowcount > 0
+
+    def list_open_copy_orders(self, sub_id: str) -> list[dict[str, Any]]:
+        """按开仓时间升序列出指定模拟跟单账户当前所有未平仓（`OPEN`）持仓单。"""
+        sql = """
+        SELECT * FROM copy_orders
+        WHERE sub_id = ? AND position_status = 'OPEN'
+        ORDER BY trade_ts ASC, id ASC
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (sub_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def close_copy_order(
+        self,
+        order_id: int,
+        *,
+        status: str,
+        exit_price: float,
+        pnl_usd: float,
+        closed_at: int,
+        skip_reason: str = "",
+    ) -> bool:
+        """将一条未平仓模拟跟单更新为已平仓（跟卖或结算）并写入精确已实现盈亏。
+
+        Args:
+            order_id: `copy_orders.id` 主键。
+            status: 平仓状态（如 `CLOSED_SOLD` 或 `CLOSED_SETTLED`）。
+            exit_price: 卖出平仓价或市场结算赔付价（赢方 `1.0` / 输方 `0.0`）。
+            pnl_usd: 该笔最终已实现净盈亏（USD）。
+            closed_at: 平仓或结算时间戳。
+            skip_reason: 平仓说明文案（如跟卖平仓或市场结算赢/输）。
+
+        Returns:
+            成功由 `OPEN` 转为 `CLOSED` 返回 `True`。
+        """
+        sql = """
+        UPDATE copy_orders
+        SET status = ?,
+            position_status = 'CLOSED',
+            exit_price = ?,
+            pnl_usd = ?,
+            closed_at = ?,
+            skip_reason = ?
+        WHERE id = ? AND position_status = 'OPEN'
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (status, round(float(exit_price), 4), round(float(pnl_usd), 2), int(closed_at), skip_reason, int(order_id)),
             )
             return cur.rowcount > 0
 
@@ -1843,3 +2022,343 @@ class SQLiteStore:
                 }
             )
         return out
+
+    # ---------- 真实跟单（Live Copy-Trading）持久化 ----------
+
+    @staticmethod
+    def _row_to_live_subscription(row: sqlite3.Row) -> dict[str, Any]:
+        """将 `live_copy_subscriptions` 表行转换为结构化字典并计算剩余可用额度。"""
+        budget = float(row["max_usage_budget_usd"])
+        spent = float(row["spent_usd"])
+        remaining = round(max(0.0, budget - spent), 2)
+        util_pct = round(min(1.0, spent / budget), 4) if budget > 0 else 0.0
+        return {
+            "live_sub_id": row["live_sub_id"],
+            "address": row["address"],
+            "display_name": row["display_name"],
+            "source_paper_sub_id": row["source_paper_sub_id"] or "",
+            "paper_allocation_usd": float(row["paper_allocation_usd"]),
+            "scale_ratio": float(row["scale_ratio"]),
+            "execution_mode": row["execution_mode"],
+            "status": row["status"],
+            "max_usage_budget_usd": budget,
+            "spent_usd": spent,
+            "remaining_budget_usd": remaining,
+            "budget_utilization_pct": util_pct,
+            "daily_spend_cap_usd": float(row["daily_spend_cap_usd"]),
+            "max_order_usd": float(row["max_order_usd"]),
+            "max_position_pct": float(row["max_position_pct"]),
+            "max_delay_seconds": int(row["max_delay_seconds"]),
+            "max_slippage_cents": float(row["max_slippage_cents"]),
+            "stop_loss_pct": float(row["stop_loss_pct"]),
+            "max_drawdown_stop_pct": float(row["max_drawdown_stop_pct"]),
+            "avoid_categories": json.loads(row["avoid_categories_json"] or "[]"),
+            "auto_apply_ai": bool(row["auto_apply_ai"]),
+            "review_interval_hours": float(row["review_interval_hours"]),
+            "baseline_metrics": json.loads(row["baseline_metrics_json"] or "{}"),
+            "equity_usd": float(row["equity_usd"]),
+            "realized_pnl_usd": float(row["realized_pnl_usd"]),
+            "peak_equity_usd": float(row["peak_equity_usd"]),
+            "max_drawdown_pct": float(row["max_drawdown_pct"]),
+            "sync_step_count": int(row["sync_step_count"]),
+            "last_synced_ts": int(row["last_synced_ts"]),
+            "last_review_at": int(row["last_review_at"]),
+            "next_review_at": int(row["next_review_at"]),
+            "stop_reason": row["stop_reason"] or "",
+            "created_at": int(row["created_at"]),
+            "updated_at": int(row["updated_at"]),
+        }
+
+    def create_live_subscription(self, sub: dict[str, Any]) -> dict[str, Any]:
+        """创建一条真实跟单订阅配置并初始化最大金额额度与实盘净值基线。
+
+        Args:
+            sub: 包含 `live_sub_id`、交易员地址、最大使用金额额度、同比例参数与执行模式的字典。
+
+        Returns:
+            持久化后的真实跟单订阅字典。
+        """
+        now = int(time.time())
+        interval_sec = max(60, int(float(sub.get("review_interval_hours", 4.0)) * 3600))
+        budget = float(sub["max_usage_budget_usd"])
+        sql = """
+        INSERT INTO live_copy_subscriptions (
+            live_sub_id, address, display_name, source_paper_sub_id, paper_allocation_usd,
+            scale_ratio, execution_mode, status,
+            max_usage_budget_usd, spent_usd, daily_spend_cap_usd, max_order_usd,
+            max_position_pct, max_delay_seconds, max_slippage_cents,
+            stop_loss_pct, max_drawdown_stop_pct, avoid_categories_json,
+            auto_apply_ai, review_interval_hours, baseline_metrics_json,
+            equity_usd, realized_pnl_usd, peak_equity_usd, max_drawdown_pct,
+            sync_step_count, last_synced_ts, last_review_at, next_review_at, stop_reason,
+            created_at, updated_at
+        ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?, ?,
+            ?, 0.0, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, ?, ?,
+            ?, 0.0, ?, 0.0,
+            0, ?, 0, ?, '',
+            ?, ?
+        )
+        """
+        with self._connect() as conn:
+            conn.execute(
+                sql,
+                (
+                    sub["live_sub_id"],
+                    sub["address"].lower(),
+                    sub["display_name"],
+                    str(sub.get("source_paper_sub_id") or ""),
+                    float(sub.get("paper_allocation_usd", 0.0)),
+                    float(sub.get("scale_ratio", 1.0)),
+                    str(sub.get("execution_mode") or "dry_run"),
+                    str(sub.get("status") or "active"),
+                    budget,
+                    float(sub["daily_spend_cap_usd"]),
+                    float(sub["max_order_usd"]),
+                    float(sub["max_position_pct"]),
+                    int(sub["max_delay_seconds"]),
+                    float(sub["max_slippage_cents"]),
+                    float(sub["stop_loss_pct"]),
+                    float(sub["max_drawdown_stop_pct"]),
+                    json.dumps(sub.get("avoid_categories") or [], ensure_ascii=False),
+                    1 if sub.get("auto_apply_ai", True) else 0,
+                    float(sub.get("review_interval_hours", 4.0)),
+                    json.dumps(sub.get("baseline_metrics") or {}, ensure_ascii=False),
+                    budget,
+                    budget,
+                    int(sub.get("last_synced_ts", now)),
+                    int(sub.get("next_review_at", now + interval_sec)),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_live_subscription(sub["live_sub_id"]) or sub
+
+    def get_live_subscription(self, live_sub_id: str) -> dict[str, Any] | None:
+        """按 `live_sub_id` 查询单条真实跟单订阅详情。"""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM live_copy_subscriptions WHERE live_sub_id = ?", (live_sub_id,)
+            ).fetchone()
+        return self._row_to_live_subscription(row) if row else None
+
+    def list_live_subscriptions(self, status: str | None = None) -> list[dict[str, Any]]:
+        """列出全部真实跟单订阅记录，并附带订单数、复盘数与近 24h 已用额度。
+
+        Args:
+            status: 可选状态过滤（`active/paused/stopped`）。
+
+        Returns:
+            按创建时间倒序排列的真实跟单订阅字典列表。
+        """
+        day_ago = int(time.time()) - 86400
+        if status:
+            sql = """
+            SELECT s.*,
+                   (SELECT COUNT(*) FROM live_copy_orders o WHERE o.live_sub_id = s.live_sub_id) AS orders_count,
+                   (SELECT COUNT(*) FROM live_copy_reviews r WHERE r.live_sub_id = s.live_sub_id) AS reviews_count,
+                   (SELECT COALESCE(SUM(o.notional_usd), 0.0) FROM live_copy_orders o
+                    WHERE o.live_sub_id = s.live_sub_id
+                      AND o.status IN ('LIVE_FILLED', 'DRY_RUN_FILLED', 'STOPPED_OUT')
+                      AND o.created_at >= ?) AS daily_spent_usd
+            FROM live_copy_subscriptions s
+            WHERE s.status = ?
+            ORDER BY s.created_at DESC
+            """
+            params: tuple[Any, ...] = (day_ago, status)
+        else:
+            sql = """
+            SELECT s.*,
+                   (SELECT COUNT(*) FROM live_copy_orders o WHERE o.live_sub_id = s.live_sub_id) AS orders_count,
+                   (SELECT COUNT(*) FROM live_copy_reviews r WHERE r.live_sub_id = s.live_sub_id) AS reviews_count,
+                   (SELECT COALESCE(SUM(o.notional_usd), 0.0) FROM live_copy_orders o
+                    WHERE o.live_sub_id = s.live_sub_id
+                      AND o.status IN ('LIVE_FILLED', 'DRY_RUN_FILLED', 'STOPPED_OUT')
+                      AND o.created_at >= ?) AS daily_spent_usd
+            FROM live_copy_subscriptions s
+            ORDER BY s.created_at DESC
+            """
+            params = (day_ago,)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            item = self._row_to_live_subscription(r)
+            item["orders_count"] = int(r["orders_count"])
+            item["reviews_count"] = int(r["reviews_count"])
+            item["daily_spent_usd"] = round(float(r["daily_spent_usd"] or 0.0), 2)
+            results.append(item)
+        return results
+
+    def list_due_live_subscriptions(self, now_ts: int | None = None) -> list[dict[str, Any]]:
+        """查询已到 4 小时 AI 复盘时间的活跃（`active`）真实跟单订阅列表。"""
+        ts = now_ts if now_ts is not None else int(time.time())
+        sql = """
+        SELECT * FROM live_copy_subscriptions
+        WHERE status = 'active' AND next_review_at <= ?
+        ORDER BY next_review_at ASC
+        """
+        with self._connect() as conn:
+            rows = conn.execute(sql, (ts,)).fetchall()
+        return [self._row_to_live_subscription(r) for r in rows]
+
+    def update_live_subscription(self, live_sub_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        """增量更新真实跟单参数、额度消耗、执行模式、状态或下次复盘时间。"""
+        if not fields:
+            return self.get_live_subscription(live_sub_id)
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [int(time.time())]
+        direct_cols = {
+            "display_name", "execution_mode", "status", "max_usage_budget_usd",
+            "spent_usd", "daily_spend_cap_usd", "max_order_usd", "max_position_pct",
+            "max_delay_seconds", "max_slippage_cents", "stop_loss_pct",
+            "max_drawdown_stop_pct", "review_interval_hours", "equity_usd",
+            "realized_pnl_usd", "peak_equity_usd", "max_drawdown_pct",
+            "sync_step_count", "last_synced_ts", "last_review_at", "next_review_at",
+            "stop_reason", "scale_ratio",
+        }
+        for key, val in fields.items():
+            if key == "avoid_categories":
+                sets.append("avoid_categories_json = ?")
+                params.append(json.dumps(val or [], ensure_ascii=False))
+            elif key == "auto_apply_ai":
+                sets.append("auto_apply_ai = ?")
+                params.append(1 if val else 0)
+            elif key in direct_cols:
+                sets.append(f"{key} = ?")
+                params.append(val)
+        params.append(live_sub_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE live_copy_subscriptions SET {', '.join(sets)} WHERE live_sub_id = ?", params)
+        return self.get_live_subscription(live_sub_id)
+
+    def sum_live_orders_spent_since(self, live_sub_id: str, since_ts: int) -> float:
+        """统计指定真实跟单自 `since_ts` 以来已实际占用额度的成交总金额（用于日限额硬校验）。"""
+        sql = """
+        SELECT COALESCE(SUM(notional_usd), 0.0) AS total_spent
+        FROM live_copy_orders
+        WHERE live_sub_id = ?
+          AND status IN ('LIVE_FILLED', 'DRY_RUN_FILLED', 'STOPPED_OUT')
+          AND created_at >= ?
+        """
+        with self._connect() as conn:
+            row = conn.execute(sql, (live_sub_id, since_ts)).fetchone()
+        return round(float(row["total_spent"] or 0.0), 2) if row else 0.0
+
+    def insert_live_order(self, order: dict[str, Any]) -> bool:
+        """幂等写入一条真实跟单执行或风控拦截记录（按 `live_sub_id + source_trade_id` 去重）。"""
+        sql = """
+        INSERT OR IGNORE INTO live_copy_orders (
+            live_sub_id, source_trade_id, condition_id, asset_id, market_title,
+            category, outcome, side, trader_price, limit_price, slippage_cents,
+            shares, notional_usd, execution_mode, exchange_order_id, status,
+            skip_reason, pnl_usd, trade_ts, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    order["live_sub_id"],
+                    order["source_trade_id"],
+                    order["condition_id"],
+                    str(order.get("asset_id") or ""),
+                    order["market_title"],
+                    order["category"],
+                    order["outcome"],
+                    order["side"],
+                    float(order["trader_price"]),
+                    float(order["limit_price"]),
+                    float(order["slippage_cents"]),
+                    float(order["shares"]),
+                    float(order["notional_usd"]),
+                    str(order.get("execution_mode") or "dry_run"),
+                    str(order.get("exchange_order_id") or ""),
+                    order["status"],
+                    str(order.get("skip_reason") or ""),
+                    float(order.get("pnl_usd", 0.0)),
+                    int(order["trade_ts"]),
+                    int(time.time()),
+                ),
+            )
+            return cur.rowcount > 0
+
+    def list_live_orders(self, live_sub_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        """按时间倒序查询某条真实跟单的订单与拦截记录。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM live_copy_orders WHERE live_sub_id = ? ORDER BY trade_ts DESC, id DESC LIMIT ?",
+                (live_sub_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def insert_live_review(self, review: dict[str, Any]) -> int:
+        """持久化一条真实跟单的 4 小时 AI 复盘决策记录并返回自增 ID。"""
+        sql = """
+        INSERT INTO live_copy_reviews (
+            live_sub_id, trigger_type, action, summary, drift_signals_json,
+            before_params_json, recommended_params_json, after_params_json,
+            applied, model, token_usage_json, metrics_snapshot_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        with self._connect() as conn:
+            cur = conn.execute(
+                sql,
+                (
+                    review["live_sub_id"],
+                    review.get("trigger_type", "manual"),
+                    review["action"],
+                    review["summary"],
+                    json.dumps(review.get("drift_signals") or [], ensure_ascii=False),
+                    json.dumps(review.get("before_params") or {}, ensure_ascii=False),
+                    json.dumps(review.get("recommended_params") or {}, ensure_ascii=False),
+                    json.dumps(review.get("after_params") or {}, ensure_ascii=False),
+                    1 if review.get("applied") else 0,
+                    str(review.get("model") or ""),
+                    json.dumps(review.get("token_usage") or {}, ensure_ascii=False),
+                    json.dumps(review.get("metrics_snapshot") or {}, ensure_ascii=False),
+                    int(time.time()),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_live_reviews(self, live_sub_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        """按时间倒序查询某条真实跟单的 4 小时 AI 复盘历史。"""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM live_copy_reviews WHERE live_sub_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                (live_sub_id, limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "live_sub_id": r["live_sub_id"],
+                    "trigger_type": r["trigger_type"],
+                    "action": r["action"],
+                    "summary": r["summary"],
+                    "drift_signals": json.loads(r["drift_signals_json"] or "[]"),
+                    "before_params": json.loads(r["before_params_json"] or "{}"),
+                    "recommended_params": json.loads(r["recommended_params_json"] or "{}"),
+                    "after_params": json.loads(r["after_params_json"] or "{}"),
+                    "applied": bool(r["applied"]),
+                    "model": r["model"],
+                    "token_usage": json.loads(r["token_usage_json"] or "{}"),
+                    "metrics_snapshot": json.loads(r["metrics_snapshot_json"] or "{}"),
+                    "created_at": int(r["created_at"]),
+                }
+            )
+        return out
+
+    def mark_live_review_applied(self, review_id: int, after_params: dict[str, Any]) -> None:
+        """将某条待人工审批的真实跟单 AI 复盘建议标记为已采纳生效。"""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE live_copy_reviews SET applied = 1, after_params_json = ? WHERE id = ?",
+                (json.dumps(after_params, ensure_ascii=False), review_id),
+            )

@@ -260,6 +260,7 @@ def parse_intent_json(raw_text: str, defaults: dict[str, Any]) -> dict[str, Any]
         lb_period = "MONTH"
 
     prefer_high_score = bool(data.get("prefer_high_score", defaults.get("prefer_high_score", False)))
+    similar_to_trader = str(data.get("similar_to_trader") or defaults.get("similar_to_trader") or "").strip()
 
     return {
         "source": raw_source,
@@ -282,6 +283,7 @@ def parse_intent_json(raw_text: str, defaults: dict[str, Any]) -> dict[str, Any]
         "recent_pnl_days": recent_pnl_days,
         "require_positive_recent_pnl": require_positive_recent_pnl,
         "prefer_high_score": prefer_high_score,
+        "similar_to_trader": similar_to_trader,
         "summary": str(data.get("summary") or "按用户设定的跟单约束执行批量海选").strip(),
     }
 

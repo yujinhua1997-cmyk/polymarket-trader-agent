@@ -203,6 +203,115 @@ class TestSmartCopyTrading(unittest.TestCase):
         self.assertIn("Crypto", applied_detail["avoid_categories"])
         self.assertTrue(applied_detail["reviews"][0]["applied"])
 
+    def test_real_trader_paper_open_sell_and_settlement_lifecycle(self) -> None:
+        """验证真实交易员模拟盘全生命周期：BUY开仓(未平仓OPEN) -> SELL跟卖平仓(CLOSED_SOLD) & 市场结算(CLOSED_SETTLED)精确核算盈利。"""
+        from polymarket_agent.models import Trade
+
+        real_addr = "0x92839e2d4f467ae41dc141913585afad1d474277"
+        detail = self.engine.enroll_trader(
+            {
+                "address": real_addr,
+                "display_name": "wangyou1288",
+                "allocation_usd": 1000.0,
+                "max_position_pct": 10.0,  # 单笔 $100
+                "max_delay_seconds": 60,
+                "max_slippage_cents": 0.03,
+                "avoid_categories": [],
+                "initial_sync": False,
+            }
+        )
+        sub_id = detail["sub_id"]
+        now = int(time.time())
+
+        # Step 1: 目标交易员买入 2 笔不同市场 -> 模拟盘开出 2 笔未平仓单（OPEN），盈亏固定为 0，可用现金扣除 $200
+        buy_trades = [
+            Trade(
+                trade_id="t_buy_1",
+                address=real_addr,
+                condition_id="cid_m1",
+                asset_id="asset_1",
+                market_title="Market 1 (Will Close by Sell)",
+                category="Esports",
+                outcome="Yes",
+                side="BUY",
+                price=0.50,
+                size=200.0,
+                usdc_value=100.0,
+                timestamp=now + 10,
+            ),
+            Trade(
+                trade_id="t_buy_2",
+                address=real_addr,
+                condition_id="cid_m2",
+                asset_id="asset_2",
+                market_title="Market 2 (Will Settle Win)",
+                category="Sports",
+                outcome="Yes",
+                side="BUY",
+                price=0.40,
+                size=250.0,
+                usdc_value=100.0,
+                timestamp=now + 20,
+            ),
+        ]
+        res1 = self.engine.sync_subscription(sub_id, injected_trades=buy_trades, injected_resolutions={})
+        self.assertEqual(res1["new_orders"], 2)
+        self.assertEqual(res1["closed_orders"], 0)
+        sub1 = res1["subscription"]
+        self.assertEqual(sub1["realized_pnl_usd"], 0.0)
+        self.assertEqual(sub1["equity_usd"], 1000.0)
+        self.assertEqual(sub1["cash_usd"], 800.0)  # 扣除 2 笔 $100 未平仓本金
+        open_orders = self.store.list_open_copy_orders(sub_id)
+        self.assertEqual(len(open_orders), 2)
+        self.assertTrue(all(o["status"] == "OPEN" and o["pnl_usd"] == 0.0 for o in open_orders))
+
+        # Step 2: 市场 1 交易员卖出止盈（SELL @ 0.80），市场 2 结算胜出（Yes -> $1.00）
+        sell_trade = [
+            Trade(
+                trade_id="t_sell_1",
+                address=real_addr,
+                condition_id="cid_m1",
+                asset_id="asset_1",
+                market_title="Market 1 (Will Close by Sell)",
+                category="Esports",
+                outcome="Yes",
+                side="SELL",
+                price=0.80,
+                size=200.0,
+                usdc_value=160.0,
+                timestamp=now + 100,
+            )
+        ]
+        resolutions = {
+            "cid_m2": {"closed": True, "resolved": True, "outcome_payouts": {"yes": 1.0, "no": 0.0}},
+        }
+        res2 = self.engine.sync_subscription(sub_id, injected_trades=sell_trade, injected_resolutions=resolutions)
+        self.assertEqual(res2["closed_orders"], 2)
+        self.assertEqual(len(self.store.list_open_copy_orders(sub_id)), 0)
+
+        orders = {o["condition_id"]: o for o in self.store.list_copy_orders(sub_id)}
+        self.assertEqual(orders["cid_m1"]["status"], "CLOSED_SOLD")
+        self.assertEqual(orders["cid_m1"]["position_status"], "CLOSED")
+        self.assertGreater(orders["cid_m1"]["pnl_usd"], 50.0)  # ~0.5055 买 -> ~0.7945 卖，盈利约 +$57
+
+        self.assertEqual(orders["cid_m2"]["status"], "CLOSED_SETTLED")
+        self.assertEqual(orders["cid_m2"]["exit_price"], 1.0)
+        self.assertGreater(orders["cid_m2"]["pnl_usd"], 140.0)  # ~0.4055 买 -> 1.00 结算，盈利约 +$146
+
+        sub2 = res2["subscription"]
+        expected_pnl = round(orders["cid_m1"]["pnl_usd"] + orders["cid_m2"]["pnl_usd"], 2)
+        self.assertEqual(sub2["realized_pnl_usd"], expected_pnl)
+        self.assertEqual(sub2["equity_usd"], round(1000.0 + expected_pnl, 2))
+        self.assertEqual(sub2["cash_usd"], sub2["equity_usd"])  # 全部平仓后现金等于净值
+
+        # 验证 post_copy_metrics 统计准确
+        metrics = self.engine.compute_post_copy_metrics(sub2, list(orders.values()))
+        self.assertEqual(metrics["open_orders"], 0)
+        self.assertEqual(metrics["closed_orders"], 2)
+        self.assertEqual(metrics["closed_sold_orders"], 1)
+        self.assertEqual(metrics["closed_settled_orders"], 1)
+        self.assertEqual(metrics["paper_win_rate"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

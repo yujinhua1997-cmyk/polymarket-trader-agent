@@ -16,6 +16,7 @@ from polymarket_agent.copy_trading.engine import CopyTradingEngine
 from polymarket_agent.copy_trading.scheduler import CopyReviewScheduler
 from polymarket_agent.demo_data import get_demo_cases
 from polymarket_agent.harness.permissions import ToolRiskTier
+from polymarket_agent.live_trading.engine import LiveCopyTradingEngine
 from polymarket_agent.storage.sqlite_store import SQLiteStore
 from polymarket_agent.tasks.manager import TaskManager
 from polymarket_agent.workflows.batch_workflow import BATCH_WORKFLOW_NODES
@@ -36,10 +37,11 @@ class AgentHTTPServer(ThreadingHTTPServer):
         store: SQLiteStore,
         task_manager: TaskManager,
         copy_engine: CopyTradingEngine,
+        live_engine: LiveCopyTradingEngine,
         copy_scheduler: CopyReviewScheduler,
         chat_agent: ResearchChatAgent,
     ) -> None:
-        """初始化多线程 HTTP 服务并绑定全部 V2 核心引擎与后台调度器。
+        """初始化多线程 HTTP 服务并绑定全部 V3/实盘核心引擎与后台调度器。
 
         Args:
             server_address: `(host, port)` 监听地址二元组。
@@ -47,13 +49,15 @@ class AgentHTTPServer(ThreadingHTTPServer):
             store: SQLite 持久化仓库。
             task_manager: 异步长任务管理器。
             copy_engine: 智能模拟跟单引擎。
-            copy_scheduler: 每 4 小时自动复盘后台调度器。
-            chat_agent: V2 多轮 ReAct 查库问答与长期记忆 Agent。
+            live_engine: 真实跟单引擎（含同比例同步与额度硬熔断）。
+            copy_scheduler: 每 4 小时自动复盘后台调度器（覆盖模拟与实盘）。
+            chat_agent: V3 多轮 ReAct 查库问答与长期记忆 Agent。
         """
         self.config = config
         self.store = store
         self.task_manager = task_manager
         self.copy_engine = copy_engine
+        self.live_engine = live_engine
         self.copy_scheduler = copy_scheduler
         self.chat_agent = chat_agent
         super().__init__(server_address, AgentRequestHandler)
@@ -228,6 +232,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         "reports_count": len(self.server.store.list_recent_reports(limit=200)),
                         "llm_traces_count": self.server.store.count_llm_traces(),
                         "copy_active_count": len(self.server.store.list_copy_subscriptions(status="active")),
+                        "live_active_count": len(self.server.store.list_live_subscriptions(status="active")),
+                        "live_executor_ready": bool(self.server.live_engine.get_executor_status()["ready_for_live_clob"]),
                         "sessions_count": len(self.server.store.list_chat_sessions(limit=200)),
                         "memories_count": len(self.server.store.list_user_memories()),
                         "episodic_count": len(self.server.store.list_episodic_memories(limit=100)),
@@ -258,6 +264,56 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 task["events"] = self.server.store.list_task_events(task_id)
                 self._send_json(task)
                 return
+
+        if path == "/api/traders/seeds":
+            # 汇总可选种子交易员（实盘 > 模拟盘 > 已分析报告 > 内置样例），供前端「按画像搜相似交易员」一键选择
+            seeds: list[dict[str, Any]] = []
+            seen_addrs: set[str] = set()
+            name_map: dict[str, str] = {}
+            for s in self.server.store.list_live_subscriptions():
+                name_map[s["address"].lower()] = s["display_name"]
+            for s in self.server.store.list_copy_subscriptions():
+                name_map.setdefault(s["address"].lower(), s["display_name"])
+
+            for rep in self.server.store.list_latest_reports_per_trader(limit=80):
+                addr = str(rep["address"]).lower()
+                if addr in seen_addrs:
+                    continue
+                seen_addrs.add(addr)
+                rdict = rep.get("report") or {}
+                m = rdict.get("metrics") or {}
+                cats = list((m.get("category_breakdown") or {}).keys())[:3]
+                seeds.append(
+                    {
+                        "address": addr,
+                        "display_name": name_map.get(addr) or f"{addr[:10]}...{addr[-4:]}",
+                        "copyability_score": float(rep.get("copyability_score") or 0.0),
+                        "tag": str(rep.get("tag") or ""),
+                        "categories": cats,
+                        "source_type": "analyzed",
+                    }
+                )
+
+            # 仅在数据库尚无任何真实分析记录时才回退内置样例，避免污染真实种子池
+            if not seeds:
+                for key, case in get_demo_cases().items():
+                    addr = case.address.lower()
+                    if addr in seen_addrs:
+                        continue
+                    seen_addrs.add(addr)
+                    seeds.append(
+                        {
+                            "address": addr,
+                            "display_name": f"{key} ({case.label.split('（')[0]})",
+                            "copyability_score": 0.0,
+                            "tag": "DEMO",
+                            "categories": [],
+                            "source_type": "demo",
+                            "demo_key": key,
+                        }
+                    )
+            self._send_json({"seeds": seeds})
+            return
 
         if path == "/api/reports":
             limit = int((qs.get("limit") or ["30"])[0])
@@ -296,6 +352,109 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Copy subscription not found"}, status=HTTPStatus.NOT_FOUND)
                 return
             self._send_json(detail)
+            return
+
+        if path == "/api/live/overview":
+            overview = self.server.live_engine.get_portfolio_overview()
+            overview["scheduler"] = self.server.copy_scheduler.get_status()
+            self._send_json(overview)
+            return
+
+        if path == "/api/live/executor-status":
+            self._send_json(self.server.live_engine.get_executor_status())
+            return
+
+        if path == "/api/live/account":
+            self._send_json(self.server.live_engine.get_cached_account_snapshot())
+            return
+
+        if path.startswith("/api/live/subscriptions/"):
+            live_sub_id = path.removeprefix("/api/live/subscriptions/").strip("/")
+            detail = self.server.live_engine.get_subscription_detail(live_sub_id)
+            if not detail:
+                self._send_json({"error": "Live copy subscription not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            self._send_json(detail)
+            return
+
+        if path == "/api/live/promote/preview":
+            try:
+                paper_sub_id = str(body.get("paper_sub_id") or "").strip()
+                if not paper_sub_id:
+                    raise ValueError("缺少源模拟跟单 ID (paper_sub_id)")
+                if body.get("max_usage_budget_usd") is None:
+                    raise ValueError("请填写最大使用金额额度 (max_usage_budget_usd)")
+                plan = self.server.live_engine.preview_promote_from_paper(
+                    paper_sub_id,
+                    float(body["max_usage_budget_usd"]),
+                    daily_cap_ratio=float(body.get("daily_cap_ratio", 0.5)),
+                )
+                self._send_json(plan, status=HTTPStatus.OK)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/live/promote":
+            try:
+                paper_sub_id = str(body.get("paper_sub_id") or "").strip()
+                if not paper_sub_id:
+                    raise ValueError("缺少源模拟跟单 ID (paper_sub_id)")
+                created = self.server.live_engine.promote_from_paper(paper_sub_id, body)
+                self._send_json(created, status=HTTPStatus.CREATED)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/live/emergency-stop":
+            reason = str(body.get("reason") or "用户触发全局一键紧急止停（Kill Switch）").strip()
+            res = self.server.live_engine.emergency_stop_all(reason=reason)
+            self._send_json(res, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/live/account/refresh":
+            snap = self.server.live_engine.refresh_account_snapshot_now()
+            self._send_json(snap, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/live/subscriptions":
+            try:
+                created = self.server.live_engine.enroll_live_trader(body)
+                self._send_json(created, status=HTTPStatus.CREATED)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path.startswith("/api/live/subscriptions/"):
+            rest = path.removeprefix("/api/live/subscriptions/").strip("/")
+            parts = rest.split("/")
+            try:
+                if len(parts) == 2:
+                    live_sub_id, action = parts[0], parts[1]
+                    if action == "sync":
+                        res = self.server.live_engine.sync_subscription(live_sub_id)
+                        self._send_json(res, status=HTTPStatus.OK)
+                        return
+                    if action == "review":
+                        res = self.server.live_engine.run_ai_review(
+                            live_sub_id,
+                            trigger_type="manual",
+                            use_deepseek=bool(body.get("use_deepseek", True)),
+                            sync_before_review=bool(body.get("sync_before_review", False)),
+                        )
+                        self._send_json(res, status=HTTPStatus.OK)
+                        return
+                    if action == "params":
+                        updated = self.server.live_engine.update_params(live_sub_id, body)
+                        self._send_json(updated, status=HTTPStatus.OK)
+                        return
+                if len(parts) == 4 and parts[1] == "reviews" and parts[3] == "apply":
+                    live_sub_id = parts[0]
+                    review_id = int(parts[2])
+                    updated = self.server.live_engine.apply_review_decision(live_sub_id, review_id)
+                    self._send_json(updated, status=HTTPStatus.OK)
+                    return
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             return
 
         if path == "/api/chat/sessions":
@@ -398,6 +557,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/copy/subscriptions":
             try:
+                addr_chk = str(body.get("address") or "").strip().lower()
+                demo_addrs = {c.address.lower() for c in get_demo_cases().values()}
+                is_demo_req = bool(str(body.get("demo_key") or "").strip()) or addr_chk in demo_addrs
+                if is_demo_req and not bool(body.get("allow_demo", False)):
+                    raise ValueError("模拟跟单已关闭虚拟样例入池，仅支持添加真实的 Polymarket 交易员钱包地址。")
                 created = self.server.copy_engine.enroll_trader(body)
                 self._send_json(created, status=HTTPStatus.CREATED)
             except (ValueError, RuntimeError) as exc:
@@ -439,6 +603,86 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError) as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
+
+        if path == "/api/live/promote/preview":
+            try:
+                paper_sub_id = str(body.get("paper_sub_id") or "").strip()
+                if not paper_sub_id:
+                    raise ValueError("缺少源模拟跟单 ID (paper_sub_id)")
+                if body.get("max_usage_budget_usd") is None:
+                    raise ValueError("请填写最大使用金额额度 (max_usage_budget_usd)")
+                plan = self.server.live_engine.preview_promote_from_paper(
+                    paper_sub_id,
+                    float(body["max_usage_budget_usd"]),
+                    daily_cap_ratio=float(body.get("daily_cap_ratio", 0.5)),
+                )
+                self._send_json(plan, status=HTTPStatus.OK)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/live/promote":
+            try:
+                paper_sub_id = str(body.get("paper_sub_id") or "").strip()
+                if not paper_sub_id:
+                    raise ValueError("缺少源模拟跟单 ID (paper_sub_id)")
+                created = self.server.live_engine.promote_from_paper(paper_sub_id, body)
+                self._send_json(created, status=HTTPStatus.CREATED)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/live/emergency-stop":
+            reason = str(body.get("reason") or "用户触发全局一键紧急止停（Kill Switch）").strip()
+            res = self.server.live_engine.emergency_stop_all(reason=reason)
+            self._send_json(res, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/live/account/refresh":
+            snap = self.server.live_engine.refresh_account_snapshot_now()
+            self._send_json(snap, status=HTTPStatus.OK)
+            return
+
+        if path == "/api/live/subscriptions":
+            try:
+                created = self.server.live_engine.enroll_live_trader(body)
+                self._send_json(created, status=HTTPStatus.CREATED)
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path.startswith("/api/live/subscriptions/"):
+            rest = path.removeprefix("/api/live/subscriptions/").strip("/")
+            parts = rest.split("/")
+            try:
+                if len(parts) == 2:
+                    live_sub_id, action = parts[0], parts[1]
+                    if action == "sync":
+                        res = self.server.live_engine.sync_subscription(live_sub_id)
+                        self._send_json(res, status=HTTPStatus.OK)
+                        return
+                    if action == "review":
+                        res = self.server.live_engine.run_ai_review(
+                            live_sub_id,
+                            trigger_type="manual",
+                            use_deepseek=bool(body.get("use_deepseek", True)),
+                            sync_before_review=bool(body.get("sync_before_review", False)),
+                        )
+                        self._send_json(res, status=HTTPStatus.OK)
+                        return
+                    if action == "params":
+                        updated = self.server.live_engine.update_params(live_sub_id, body)
+                        self._send_json(updated, status=HTTPStatus.OK)
+                        return
+                if len(parts) == 4 and parts[1] == "reviews" and parts[3] == "apply":
+                    live_sub_id = parts[0]
+                    review_id = int(parts[2])
+                    updated = self.server.live_engine.apply_review_decision(live_sub_id, review_id)
+                    self._send_json(updated, status=HTTPStatus.OK)
+                    return
+            except (ValueError, RuntimeError) as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            return
 
         if path == "/api/chat/sessions":
             session = self.server.chat_agent.create_session(title=str(body.get("title") or "新调研对话"))
@@ -562,10 +806,17 @@ def create_web_server(
     db = store or SQLiteStore(config.db_path)
     manager = TaskManager(config=config, store=db)
     copy_engine = CopyTradingEngine(config=config, store=db)
-    copy_scheduler = CopyReviewScheduler(engine=copy_engine, poll_interval_seconds=30.0, use_deepseek=True)
+    live_engine = LiveCopyTradingEngine(config=config, store=db)
+    copy_scheduler = CopyReviewScheduler(
+        engine=copy_engine,
+        live_engine=live_engine,
+        poll_interval_seconds=30.0,
+        use_deepseek=True,
+    )
     chat_agent = ResearchChatAgent(config=config, store=db, copy_engine=copy_engine)
     if start_scheduler:
         copy_scheduler.start()
+        live_engine.start_account_cache_refresher()
         manager.recover_interrupted_tasks()
     return AgentHTTPServer(
         (host, port),
@@ -573,6 +824,7 @@ def create_web_server(
         store=db,
         task_manager=manager,
         copy_engine=copy_engine,
+        live_engine=live_engine,
         copy_scheduler=copy_scheduler,
         chat_agent=chat_agent,
     )

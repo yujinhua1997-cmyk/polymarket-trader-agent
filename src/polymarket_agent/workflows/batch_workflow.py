@@ -9,6 +9,10 @@ import time
 from dataclasses import asdict
 from typing import Any, Callable
 
+from polymarket_agent.analytics.similarity import (
+    compute_trader_similarity,
+    extract_seed_signature,
+)
 from polymarket_agent.clients.deepseek import DeepSeekAPIError, DeepSeekClient
 from polymarket_agent.clients.polymarket import PolymarketAPIError, PolymarketClient
 from polymarket_agent.config import AppConfig, CopyConstraints
@@ -268,17 +272,40 @@ def _deterministic_intent_parse(user_goal: str, defaults: dict[str, Any]) -> dic
         k in text for k in ("高分", "多一点", "越多越好", "优质")
     )
 
-    # 7. 推断数据源
+    # 7. 检测“通过交易员画像搜索类似交易员”意图并推断数据源
     extracted_addrs = _extract_addresses_from_text(raw_goal)
-    if extracted_addrs:
-        source = "custom_addresses"
-    elif any(k in text for k in ("样例", "demo", "内置池", "测试池", "样例池")):
+    is_similar_intent = any(
+        k in text for k in ("类似", "相似", "同风格", "同类型", "同画像", "画像", "模仿", "similar", "like ")
+    )
+    similar_to_trader = str(defaults.get("similar_to_trader") or "").strip()
+    if not similar_to_trader and is_similar_intent:
+        if extracted_addrs:
+            similar_to_trader = extracted_addrs[0]
+        else:
+            # 尝试提取中文/英文名，如“和 fantasy7788 类似”“类似 wangyou1288 风格”“像 swing_alpha 这样”
+            m_name = re.search(
+                r"(?:和|跟|像|参考|类似|相似|对标)\s*([A-Za-z0-9_.\-]{3,42})\s*(?:类似|相似|风格|画像|这样|同款|交易员)?",
+                raw_goal,
+            )
+            if m_name:
+                cand_name = m_name.group(1).strip()
+                if cand_name.lower() not in ("polymarket", "usd", "usdc", "top", "bot"):
+                    similar_to_trader = cand_name
+
+    if any(k in text for k in ("样例", "demo", "内置池", "测试池", "样例池")):
         source = "demo_pool"
+    elif similar_to_trader:
+        # 相似画像搜索默认在实时排行榜里“以人找人”，绝不把种子地址当成单钱包 custom_addresses
+        source = "leaderboard"
+    elif extracted_addrs:
+        source = "custom_addresses"
     else:
         source = str(defaults.get("inferred_source") or "leaderboard")
 
     cats_label = " / ".join(preferred_cats) if preferred_cats else "全板块"
     extra_rules: list[str] = []
+    if similar_to_trader:
+        extra_rules.append(f"画像相似种子:{similar_to_trader[:14]}")
     if recent_active_days > 0:
         vol_txt = f">=${min_recent_volume_usd:,.0f}" if min_recent_volume_usd > 1 else "有交易量"
         extra_rules.append(f"近{recent_active_days}天{vol_txt}")
@@ -302,6 +329,7 @@ def _deterministic_intent_parse(user_goal: str, defaults: dict[str, Any]) -> dic
         "recent_pnl_days": recent_pnl_days,
         "require_positive_recent_pnl": require_positive_recent_pnl,
         "prefer_high_score": prefer_high_score,
+        "similar_to_trader": similar_to_trader,
         "summary": (
             f"数据源 {source} | 扫描 {candidate_limit} 人 | 资金 ${capital:,.0f} | "
             f"延迟 {delay}s | 最小持仓 {min_hold}h | 赛道 {cats_label}{extra_suffix}"
@@ -387,6 +415,7 @@ def _build_compact_candidate_card(
     display_name: str,
     report_dict: dict[str, Any],
     category_match: dict[str, Any] | None = None,
+    similarity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """将完整报告压缩为前端候选表与组合对比所需的精简结构，防止 Checkpoint 体积膨胀。
 
@@ -395,15 +424,17 @@ def _build_compact_candidate_card(
         display_name: 展示名称或排行榜用户名。
         report_dict: `TraderResearchReport.to_dict()` 输出字典。
         category_match: 交易员与用户自然语言目标板块的匹配度评估字典。
+        similarity: 相似画像搜索模式下的 6 维度相似度评估字典（非相似模式为 `None`）。
 
     Returns:
-        精简后的候选人摘要对象（保留完整 metrics、llm_profile、板块匹配与代表性市场）。
+        精简后的候选人摘要对象（保留完整 metrics、llm_profile、板块匹配、画像相似度与代表性市场）。
     """
     return {
         "address": address.lower(),
         "display_name": display_name,
         "metrics": report_dict["metrics"],
         "category_match": category_match or {"matched": True, "matched_categories": [], "matched_markets": 0, "matched_pnl_usd": 0.0},
+        "similarity": similarity,
         "top_winning_markets": report_dict.get("top_winning_markets", [])[:3],
         "top_losing_markets": report_dict.get("top_losing_markets", [])[:3],
         "open_positions": report_dict.get("open_positions", [])[:5],
@@ -439,6 +470,124 @@ class BatchScanWorkflow:
         """检查取消标志，若已被取消则立即抛出 `TaskCancelledError` 中断后续节点。"""
         if self.is_cancelled():
             raise TaskCancelledError("任务已被用户手动取消")
+
+    def _resolve_seed_trader_profile(
+        self,
+        seed_query: str,
+        *,
+        base_constraints: CopyConstraints,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """解析种子交易员（支持 demo_key、历史库名称模糊匹配、缓存报告或实时抓取），返回画像摘要与量化指标。
+
+        Args:
+            seed_query: 种子交易员的 0x 地址、内置样例 key 或已分析交易员名称。
+            base_constraints: 实时抓取种子交易员时使用的量化约束。
+
+        Returns:
+            `(seed_profile_summary, seed_metrics_dict)` 二元组。
+
+        Raises:
+            RuntimeError: 当种子交易员既无法匹配本地库也不是合法 0x 地址，或实时拉取失败时抛出。
+        """
+        q = seed_query.strip()
+        q_low = q.lower()
+        demo_cases = get_demo_cases()
+
+        # 1. 优先匹配内置样例池（按 key 或 address）
+        for key, case in demo_cases.items():
+            if q_low in (key.lower(), case.address.lower()) or q_low in case.label.lower():
+                rep = run_trader_inspection_from_data(
+                    address=case.address,
+                    trades=case.trades,
+                    open_positions=case.open_positions,
+                    closed_positions=case.closed_positions,
+                    price_histories=case.price_histories,
+                    config=self.config,
+                    constraints=base_constraints,
+                    store=self.store,
+                    use_llm=True,
+                    use_mock_llm=True,
+                    reference_now_ts=case.reference_now_ts,
+                )
+                rdict = rep.to_dict()
+                sig = extract_seed_signature(
+                    address=case.address,
+                    display_name=f"{case.key} ({case.label.split('（')[0]})",
+                    metrics=rdict["metrics"],
+                    llm_profile=rdict.get("llm_profile"),
+                )
+                return sig, rdict["metrics"]
+
+        # 2. 构建本地名称 -> 地址索引（覆盖实盘、模拟盘）并匹配历史已分析报告
+        name_to_addr: dict[str, tuple[str, str]] = {}
+        addr_to_name: dict[str, str] = {}
+        for s in self.store.list_live_subscriptions():
+            a = str(s["address"]).lower()
+            name_to_addr[str(s["display_name"]).lower()] = (a, str(s["display_name"]))
+            addr_to_name[a] = str(s["display_name"])
+        for s in self.store.list_copy_subscriptions():
+            a = str(s["address"]).lower()
+            name_to_addr.setdefault(str(s["display_name"]).lower(), (a, str(s["display_name"])))
+            addr_to_name.setdefault(a, str(s["display_name"]))
+
+        resolved_addr = q_low if (q_low.startswith("0x") and len(q_low) >= 40) else ""
+        resolved_name = addr_to_name.get(resolved_addr, "")
+        if not resolved_addr:
+            for lname, (a, orig_name) in name_to_addr.items():
+                if q_low in lname or lname in q_low:
+                    resolved_addr = a
+                    resolved_name = orig_name
+                    break
+
+        reports = self.store.list_latest_reports_per_trader(limit=200)
+        for rep_row in reports:
+            r_addr = str(rep_row["address"]).lower()
+            if resolved_addr and r_addr == resolved_addr:
+                rdict = rep_row["report"]
+                sig = extract_seed_signature(
+                    address=r_addr,
+                    display_name=resolved_name or f"{r_addr[:10]}...{r_addr[-4:]}",
+                    metrics=rdict["metrics"],
+                    llm_profile=rdict.get("llm_profile"),
+                )
+                return sig, rdict["metrics"]
+
+        # 若仍未找到地址，但在历史批量任务卡片中按用户名反查地址
+        if not resolved_addr:
+            for t in self.store.list_tasks(limit=30):
+                cp = t.get("checkpoint") or {}
+                for card in cp.get("candidate_cards") or []:
+                    dname = str(card.get("display_name") or "")
+                    if q_low in dname.lower():
+                        resolved_addr = str(card["address"]).lower()
+                        resolved_name = dname
+                        sig = extract_seed_signature(
+                            address=resolved_addr,
+                            display_name=dname,
+                            metrics=card["metrics"],
+                            llm_profile=card.get("llm_profile"),
+                        )
+                        return sig, card["metrics"]
+
+        # 3. 若有合法 0x 地址但本地未缓存，实时抓取一次种子交易员画像
+        if resolved_addr and resolved_addr.startswith("0x") and len(resolved_addr) >= 40:
+            rep = run_live_trader_inspection(
+                address=resolved_addr,
+                config=self.config,
+                constraints=base_constraints,
+                use_llm=False,
+                fetch_price_history=False,
+            )
+            rdict = rep.to_dict()
+            sig = extract_seed_signature(
+                address=resolved_addr,
+                display_name=resolved_name or f"{resolved_addr[:10]}...{resolved_addr[-4:]}",
+                metrics=rdict["metrics"],
+                llm_profile=rdict.get("llm_profile"),
+            )
+            return sig, rdict["metrics"]
+
+        raise RuntimeError(f"未能定位种子交易员「{seed_query}」：请直接输入其 0x 钱包地址，或先在下拉框中选择已分析过的交易员。")
 
     def run_until_review_or_done(self, task_id: str, params: dict[str, Any]) -> None:
         """从头执行工作流节点 1~3，并在节点 4 根据 `require_human_review` 暂停等待人工复核或直接完成。
@@ -519,11 +668,59 @@ class BatchScanWorkflow:
             parsed["recent_pnl_days"] = int(rule_parsed.get("recent_pnl_days") or 30)
         if not parsed.get("prefer_high_score") and rule_parsed.get("prefer_high_score"):
             parsed["prefer_high_score"] = True
+        if not parsed.get("similar_to_trader") and rule_parsed.get("similar_to_trader"):
+            parsed["similar_to_trader"] = rule_parsed["similar_to_trader"]
+
+        # 优先采用前端显式传入的种子交易员，其次采用自然语言解析出的相似种子
+        seed_query = str(params.get("similar_to_address") or parsed.get("similar_to_trader") or "").strip()
+        seed_profile: dict[str, Any] | None = None
+        seed_metrics: dict[str, Any] | None = None
+
+        if seed_query:
+            self.emit_event(
+                "node_info",
+                "parse_intent",
+                f"检测到「通过交易员画像搜索类似交易员」模式，正在提取基准种子交易员 [{seed_query}] 的多维画像...",
+                {"seed_query": seed_query},
+            )
+            seed_constraints = CopyConstraints(
+                capital_usd=float(parsed["capital_usd"]),
+                sim_delay_seconds=int(parsed["sim_delay_seconds"]),
+            )
+            seed_profile, seed_metrics = self._resolve_seed_trader_profile(
+                seed_query,
+                base_constraints=seed_constraints,
+            )
+            checkpoint["seed_trader_profile"] = seed_profile
+            parsed["similar_to_trader"] = seed_profile["address"]
+            parsed["seed_display_name"] = seed_profile["display_name"]
+
+            # 若用户未手工指定偏好板块，则自动继承种子交易员的核心优势赛道与排行榜频道
+            if not parsed.get("preferred_categories") and seed_profile.get("dominant_categories"):
+                parsed["preferred_categories"] = list(seed_profile["dominant_categories"])
+                parsed["leaderboard_categories"] = list(seed_profile["leaderboard_categories"])
+                parsed["leaderboard_category"] = seed_profile["leaderboard_categories"][0]
+
+            self.emit_event(
+                "seed_profile_ready",
+                "parse_intent",
+                (
+                    f"种子画像已就绪：{seed_profile['display_name']} | "
+                    f"优势赛道={','.join(seed_profile['dominant_categories']) or '全板块'} | "
+                    f"中位持仓={seed_profile['median_holding_hours']:.1f}h | "
+                    f"均价={seed_profile['avg_entry_price']:.2f} | "
+                    f"胜率={seed_profile['win_rate']:.0%} | 可跟单分={seed_profile['copyability_score']:.1f}"
+                ),
+                {"seed_trader_profile": seed_profile},
+            )
 
         # 计算最终生效的数据源、扫描人数、周期与多板块榜单列表（自然语言意图真正驱动下游节点）
         lock_constraints = bool(params.get("lock_constraints", False))
         if requested_source == "auto":
-            if extracted_addrs:
+            if seed_profile is not None:
+                # 相似检索模式在 auto 下默认查实时排行榜（除非文案明确说样例池）
+                effective_source = "demo_pool" if str(parsed.get("source")) == "demo_pool" else "leaderboard"
+            elif extracted_addrs:
                 effective_source = "custom_addresses"
             else:
                 effective_source = str(parsed.get("source") or "leaderboard")
@@ -541,6 +738,14 @@ class BatchScanWorkflow:
         effective_lb_cats: list[str] = list(parsed.get("leaderboard_categories") or [])
         if not effective_lb_cats:
             effective_lb_cats = [str(parsed.get("leaderboard_category") or "OVERALL").upper()]
+
+        # 当用户未指定具体板块（OVERALL 全板块海选）时，主动切换至高 Alpha 垂直分榜轮询，避开 OVERALL 头部刷子与做市机器人霸榜
+        if (
+            effective_source == "leaderboard"
+            and effective_lb_cats == ["OVERALL"]
+            and not parsed.get("preferred_categories")
+        ):
+            effective_lb_cats = ["POLITICS", "ECONOMICS", "TECH", "SPORTS", "ESPORTS", "CRYPTO"]
 
         effective_time_period = str(
             params.get("time_period") or parsed.get("leaderboard_time_period") or "MONTH"
@@ -600,6 +805,7 @@ class BatchScanWorkflow:
 
         candidates_meta: list[dict[str, Any]] = []
         demo_cases = get_demo_cases()
+        exclude_seed_addr = seed_profile["address"].lower() if seed_profile else ""
 
         if source == "demo_pool":
             if limit > len(demo_cases):
@@ -609,16 +815,20 @@ class BatchScanWorkflow:
                     f"当前数据源被手动锁定为内置样例池（仅含 {len(demo_cases)} 位演示交易员），无法凑满 {limit} 人；如需抓取实时交易员请将数据来源设为「智能识别」或「Polymarket 实时排行榜」。",
                     None,
                 )
-            for idx, (key, case) in enumerate(list(demo_cases.items())[:limit], start=1):
+            for idx, (key, case) in enumerate(list(demo_cases.items()), start=1):
+                if exclude_seed_addr and case.address.lower() == exclude_seed_addr:
+                    continue
                 candidates_meta.append(
                     {
-                        "rank": idx,
+                        "rank": len(candidates_meta) + 1,
                         "address": case.address,
                         "display_name": f"{case.key} ({case.label.split('（')[0]})",
                         "demo_key": key,
                         "source_board": "DEMO",
                     }
                 )
+                if len(candidates_meta) >= limit:
+                    break
         elif source == "custom_addresses":
             raw_addrs = list(params.get("addresses") or [])
             for ext_addr in extracted_addrs:
@@ -629,6 +839,8 @@ class BatchScanWorkflow:
             seen_custom: set[str] = set()
             for idx, addr in enumerate(raw_addrs, start=1):
                 clean = str(addr).strip().lower()
+                if exclude_seed_addr and clean == exclude_seed_addr:
+                    continue
                 if clean.startswith("0x") and len(clean) >= 10 and clean not in seen_custom:
                     seen_custom.add(clean)
                     label = label_map.get(clean) or f"Wallet #{len(candidates_meta) + 1} ({clean[:10]}...)"
@@ -643,11 +855,13 @@ class BatchScanWorkflow:
                     if len(candidates_meta) >= limit:
                         break
         else:
-            # Polymarket 实时排行榜（支持多板块均衡轮询合并去重）
+            # Polymarket 实时排行榜：采用「宽进严出高质量过采样漏斗」多板块均衡拉取 + 前置剔除刷子号
             pm = PolymarketClient(timeout=self.config.http_timeout, store=self.store)
             time_period = effective_time_period
-            boards_to_fetch = list(effective_lb_cats) or ["OVERALL"]
-            per_board_quota = max(3, min(50, int(math.ceil(limit / max(1, len(boards_to_fetch)))) + 4))
+            boards_to_fetch = list(effective_lb_cats) or ["POLITICS", "ECONOMICS", "TECH", "SPORTS", "ESPORTS", "CRYPTO"]
+            # 为抵消高频机器人/0成交号淘汰，原始候选池自动扩容 2 倍（上限 75 人），找到足够高分可跟单者后智能早停
+            raw_pool_target = min(75, max(limit * 2, limit + 10))
+            per_board_quota = max(6, min(40, int(math.ceil(raw_pool_target / max(1, len(boards_to_fetch)))) + 6))
 
             board_buckets: list[tuple[str, list[dict[str, Any]]]] = []
             board_errors: list[str] = []
@@ -658,12 +872,13 @@ class BatchScanWorkflow:
                         limit=per_board_quota,
                         time_period=time_period,
                         category=board,
+                        filter_sybil=True,
                     )
                     board_buckets.append((board, rows))
                     self.emit_event(
                         "node_info",
                         "fetch_candidates",
-                        f"排行榜 [{board}] 拉取成功：{len(rows)} 位候选交易员（周期 {time_period}）",
+                        f"排行榜 [{board}] 前置清洗拉取成功：{len(rows)} 位有效候选（周期 {time_period}，已过滤刷子与低量号）",
                         {"board": board, "fetched": len(rows)},
                     )
                 except PolymarketAPIError as exc:
@@ -675,8 +890,25 @@ class BatchScanWorkflow:
                         None,
                     )
 
-            # 按分榜轮询交错合并去重，确保多板块需求（如电竞+体育）均衡覆盖
-            seen_addrs: set[str] = set()
+            # 若单周期拉取人数仍不足扩容目标，自动补充 ALL 周期历史长青高手池（最易产出稳健 75~95 分交易员）
+            merged_count_est = sum(len(r) for _, r in board_buckets)
+            if merged_count_est < raw_pool_target and time_period != "ALL":
+                for board in boards_to_fetch[:3]:
+                    self._check_cancel()
+                    try:
+                        all_rows = pm.fetch_leaderboard(
+                            limit=max(6, per_board_quota // 2),
+                            time_period="ALL",
+                            category=board,
+                            filter_sybil=True,
+                        )
+                        if all_rows:
+                            board_buckets.append((f"{board}-ALL", all_rows))
+                    except PolymarketAPIError:
+                        continue
+
+            # 按分榜轮询交错合并去重，确保多板块均衡覆盖并排除种子交易员自身
+            seen_addrs: set[str] = {exclude_seed_addr} if exclude_seed_addr else set()
             max_len = max((len(rows) for _, rows in board_buckets), default=0)
             for pos in range(max_len):
                 for board, rows in board_buckets:
@@ -687,6 +919,7 @@ class BatchScanWorkflow:
                     if addr in seen_addrs:
                         continue
                     seen_addrs.add(addr)
+                    clean_board = board.replace("-ALL", "")
                     board_tag = f"[{board}] " if len(boards_to_fetch) > 1 or board != "OVERALL" else ""
                     candidates_meta.append(
                         {
@@ -694,21 +927,22 @@ class BatchScanWorkflow:
                             "address": addr,
                             "display_name": f"{board_tag}#{row['rank']} {row['username']}",
                             "leaderboard_pnl": row["leaderboard_pnl"],
-                            "source_board": board,
+                            "source_board": clean_board,
                         }
                     )
-                    if len(candidates_meta) >= limit:
+                    if len(candidates_meta) >= raw_pool_target:
                         break
-                if len(candidates_meta) >= limit:
+                if len(candidates_meta) >= raw_pool_target:
                     break
 
             # 若分榜去重后人数不足目标数，且未拉过 OVERALL，则用 OVERALL 兜底补齐
             if len(candidates_meta) < limit and "OVERALL" not in boards_to_fetch:
                 try:
                     fallback_rows = pm.fetch_leaderboard(
-                        limit=min(50, limit + 10),
+                        limit=min(50, limit + 15),
                         time_period=time_period,
                         category="OVERALL",
+                        filter_sybil=True,
                     )
                     for row in fallback_rows:
                         addr = row["address"]
@@ -724,7 +958,7 @@ class BatchScanWorkflow:
                                 "source_board": "OVERALL",
                             }
                         )
-                        if len(candidates_meta) >= limit:
+                        if len(candidates_meta) >= raw_pool_target:
                             break
                 except PolymarketAPIError as exc:
                     board_errors.append(f"OVERALL: {exc}")
@@ -755,20 +989,31 @@ class BatchScanWorkflow:
         self.store.update_task(task_id, current_node="analyze_batch")
         self.emit_event("node_enter", "analyze_batch", "开始逐个执行量化指标计算、延迟模拟与风控拦截...", None)
 
+        # 相似画像模式下，按种子交易员自身的持仓与频次特征自适应校准过滤门槛，避免误杀同类高手
+        eff_min_hold = float(
+            params.get("min_median_holding_hours")
+            if lock_constraints
+            else parsed["min_median_holding_hours"]
+        )
+        eff_max_tpd = float(params.get("max_trades_per_day", 80.0 if int(parsed["sim_delay_seconds"]) <= 15 else 40.0))
+        if seed_profile and not lock_constraints:
+            seed_hold = float(seed_profile.get("median_holding_hours") or 0.0)
+            seed_tpd = float(seed_profile.get("trades_per_day") or 0.0)
+            if 0 < seed_hold < eff_min_hold:
+                eff_min_hold = round(max(0.1, seed_hold * 0.5), 2)
+            if seed_tpd > eff_max_tpd * 0.8:
+                eff_max_tpd = round(min(300.0, seed_tpd * 1.8), 1)
+
         constraints = CopyConstraints(
             capital_usd=float(params.get("capital_usd") if lock_constraints else parsed["capital_usd"]),
             sim_delay_seconds=int(params.get("sim_delay_seconds") if lock_constraints else parsed["sim_delay_seconds"]),
-            min_median_holding_hours=float(
-                params.get("min_median_holding_hours")
-                if lock_constraints
-                else parsed["min_median_holding_hours"]
-            ),
+            min_median_holding_hours=eff_min_hold,
             min_market_liquidity_usd=float(
                 params.get("min_market_liquidity_usd")
                 if lock_constraints
                 else parsed["min_market_liquidity_usd"]
             ),
-            max_trades_per_day=float(params.get("max_trades_per_day", 80.0 if int(parsed["sim_delay_seconds"]) <= 15 else 40.0)),
+            max_trades_per_day=eff_max_tpd,
             recent_active_days=int(
                 params.get("recent_active_days")
                 if lock_constraints and "recent_active_days" in params
@@ -793,12 +1038,15 @@ class BatchScanWorkflow:
 
         candidate_cards: list[dict[str, Any]] = []
         passed_count = 0
+        high_score_count = 0
+        skipped_empty_count = 0
         total = len(candidates_meta)
         prefer_high_score = bool(parsed.get("prefer_high_score", False))
-        default_llm_budget = min(max(8 if prefer_high_score else 5, total), 16 if prefer_high_score else 10)
+        default_llm_budget = min(max(10 if prefer_high_score else 6, limit), 18 if prefer_high_score else 12)
         llm_profile_budget = int(params.get("max_llm_profiles") or default_llm_budget)
         llm_profile_used = 0
         preferred_categories: list[str] = list(parsed.get("preferred_categories") or [])
+        oversampled_mode = source == "leaderboard" and total > limit
 
         for idx, meta in enumerate(candidates_meta, start=1):
             self._check_cancel()
@@ -890,22 +1138,43 @@ class BatchScanWorkflow:
                         self.store.save_report(report)
                         llm_profile_used += 1
 
+                # 过采样高质量漏斗：在实时排行榜海选中，若遇到 0 成交的空壳/纯 Split 刷子账号，直接丢弃不污染结果榜
+                if oversampled_mode and report.metrics.total_trades == 0:
+                    skipped_empty_count += 1
+                    self.emit_event(
+                        "progress",
+                        "analyze_batch",
+                        f"[{idx}/{total}] {name} 无有效 CLOB 成交（疑似纯刷单/空壳号），已自动跳过",
+                        {"current": idx, "total": total, "address": addr},
+                    )
+                    continue
+
                 cat_match = _compute_category_match(
                     report.metrics.category_breakdown,
                     preferred_categories,
                     source_board=str(meta.get("source_board") or ""),
                 )
+                rep_dict = report.to_dict()
+                sim_info = (
+                    compute_trader_similarity(seed_metrics, rep_dict["metrics"])
+                    if seed_metrics is not None
+                    else None
+                )
                 card = _build_compact_candidate_card(
                     address=addr,
                     display_name=name,
-                    report_dict=report.to_dict(),
+                    report_dict=rep_dict,
                     category_match=cat_match,
+                    similarity=sim_info,
                 )
                 candidate_cards.append(card)
                 fv = report.metrics.filter_verdict
                 if fv.passed:
                     passed_count += 1
+                    if report.metrics.copyability_score >= 65.0:
+                        high_score_count += 1
                 status_word = "通过风控" if fv.passed else f"拦截({fv.tag})"
+                sim_word = f" | 画像相似度 {sim_info['similarity_score']:.1f}%" if sim_info else ""
                 match_word = (
                     f" | 命中板块:{','.join(cat_match['matched_categories']) or cat_match.get('source_board') or '是'}"
                     if preferred_categories and cat_match["matched"]
@@ -914,7 +1183,7 @@ class BatchScanWorkflow:
                 self.emit_event(
                     "candidate_done",
                     "analyze_batch",
-                    f"[{idx}/{total}] {name} -> {status_word}{match_word} | 可跟单分 {report.metrics.copyability_score:.1f} | 延迟收益 ${report.metrics.delayed_total_pnl_usd:,.2f}",
+                    f"[{idx}/{total}] {name} -> {status_word}{sim_word}{match_word} | 可跟单分 {report.metrics.copyability_score:.1f} | 延迟收益 ${report.metrics.delayed_total_pnl_usd:,.2f}",
                     {"current": idx, "total": total, "card": card},
                 )
             except TaskCancelledError:
@@ -936,15 +1205,40 @@ class BatchScanWorkflow:
                 checkpoint=checkpoint,
             )
 
-        # 按“通过风控优先 + 命中目标板块优先 + 可跟单分降序”排序
-        candidate_cards.sort(
-            key=lambda c: (
-                1 if c["metrics"]["filter_verdict"]["passed"] else 0,
-                1 if (preferred_categories and (c.get("category_match") or {}).get("matched")) else 0,
-                float(c["metrics"]["copyability_score"]),
-            ),
-            reverse=True,
-        )
+            # 高质量早停：当在扩容池中已经凑齐目标数量（limit）位 >=65 分的优质通过交易员时，立即结束海选进入复核
+            if oversampled_mode and high_score_count >= limit:
+                self.emit_event(
+                    "node_info",
+                    "analyze_batch",
+                    f"🎯 高质量漏斗早停：已发掘 {high_score_count} 位高分可跟单交易员（>=65分，满足目标 {limit} 名），提前结束扫描！",
+                    {"high_score_count": high_score_count, "target_limit": limit},
+                )
+                break
+
+        # 相似画像模式：按“通过风控优先 + 0.6*画像相似度 + 0.4*可跟单分”排序；常规模式按“风控 + 板块命中 + 可跟单分”排序
+        if seed_profile is not None:
+            candidate_cards.sort(
+                key=lambda c: (
+                    1 if c["metrics"]["filter_verdict"]["passed"] else 0,
+                    0.6 * float((c.get("similarity") or {}).get("similarity_score", 0.0))
+                    + 0.4 * float(c["metrics"]["copyability_score"]),
+                ),
+                reverse=True,
+            )
+        else:
+            candidate_cards.sort(
+                key=lambda c: (
+                    1 if c["metrics"]["filter_verdict"]["passed"] else 0,
+                    1 if (preferred_categories and (c.get("category_match") or {}).get("matched")) else 0,
+                    float(c["metrics"]["copyability_score"]),
+                ),
+                reverse=True,
+            )
+
+        # 过采样模式下截取最优质的 Top limit 呈现（若通过风控人数多于 limit 则全部保留，把低分垃圾号淘汰出榜单）
+        if oversampled_mode and len(candidate_cards) > limit:
+            keep_n = max(limit, passed_count)
+            candidate_cards = candidate_cards[:keep_n]
         rec_cap = 8 if prefer_high_score else 3
         recommended_addrs = [
             c["address"] for c in candidate_cards if c["metrics"]["filter_verdict"]["passed"]
@@ -1021,14 +1315,26 @@ class BatchScanWorkflow:
         use_deepseek = bool(params.get("use_deepseek", False)) and bool(
             self.config.deepseek_api_key and not self.config.deepseek_api_key.startswith("sk-your-")
         )
-        parsed_constraints = checkpoint.get("parsed_constraints") or {}
+        parsed_constraints = dict(checkpoint.get("parsed_constraints") or {})
+        seed_profile = checkpoint.get("seed_trader_profile")
+        if seed_profile:
+            parsed_constraints["seed_trader_profile"] = {
+                "display_name": seed_profile.get("display_name"),
+                "address": seed_profile.get("address"),
+                "dominant_categories": seed_profile.get("dominant_categories"),
+                "median_holding_hours": seed_profile.get("median_holding_hours"),
+                "avg_entry_price": seed_profile.get("avg_entry_price"),
+                "win_rate": seed_profile.get("win_rate"),
+                "style_summary": seed_profile.get("style_summary"),
+            }
 
-        # 为控制上下文体积，只向 DeepSeek 传入精简指标与已有画像摘要
+        # 为控制上下文体积，只向 DeepSeek 传入精简指标、相似度与已有画像摘要
         compact_for_llm = [
             {
                 "address": c["address"],
                 "display_name": c["display_name"],
                 "metrics": c["metrics"],
+                "similarity": c.get("similarity"),
                 "llm_profile_summary": {
                     "verdict": (c.get("llm_profile") or {}).get("verdict"),
                     "style_summary": (c.get("llm_profile") or {}).get("style_summary"),
@@ -1078,6 +1384,7 @@ class BatchScanWorkflow:
         checkpoint.setdefault("completed_nodes", []).append("compare_portfolio")
         final_result = {
             "parsed_constraints": parsed_constraints,
+            "seed_trader_profile": seed_profile,
             "candidates": cards,
             "selected_addresses": checkpoint["selected_addresses"],
             "comparison": comparison,

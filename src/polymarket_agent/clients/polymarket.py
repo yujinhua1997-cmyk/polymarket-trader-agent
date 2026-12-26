@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -112,6 +113,17 @@ class PolymarketClient:
 
         raise PolymarketAPIError(f"Failed calling {url}: {last_exc}")
 
+    _SYBIL_AUTO_USERNAME_RE = re.compile(r"^0x[a-fA-F0-9]{40}-\d{10,}$")
+
+    @classmethod
+    def _is_suspected_sybil_farm(cls, username: str, pnl: float, vol: float) -> bool:
+        """识别 Polymarket 排行榜中常见的 5 分钟二元刷子矩阵号（自动生成地址-时间戳名且 pnl/vol 异常偏高）。"""
+        if pnl <= 0 or vol < 1000.0:
+            return True
+        if cls._SYBIL_AUTO_USERNAME_RE.match(username.strip()) and vol > 0 and (pnl / vol) > 1.5:
+            return True
+        return False
+
     def fetch_leaderboard(
         self,
         *,
@@ -119,23 +131,26 @@ class PolymarketClient:
         time_period: str = "MONTH",
         category: str = "OVERALL",
         order_by: str = "PNL",
+        filter_sybil: bool = True,
     ) -> list[dict[str, Any]]:
-        """从 Polymarket Data API v2 拉取排行榜前 N 名候选交易员钱包地址与概览。
+        """从 Polymarket Data API v2 拉取排行榜前 N 名候选交易员，并默认前置剔除刷子矩阵与无效低量号。
 
         Args:
             limit: 拉取候选交易员数量上限（建议 5~50）。
             time_period: 统计周期（如 `DAY`、`WEEK`、`MONTH`、`ALL`）。
-            category: 排行榜赛道分类（如 `OVERALL`、`POLITICS`、`CRYPTO`、`SPORTS`）。
+            category: 排行榜赛道分类（如 `OVERALL`、`POLITICS`、`ECONOMICS`、`TECH`、`CRYPTO`、`SPORTS`、`ESPORTS`）。
             order_by: 排序指标（`PNL` 或 `VOL`）。
+            filter_sybil: 是否开启排行榜前置清洗（剔除 `pnl<=0`、成交量过低及 5m Split/Redeem 刷子矩阵号）。
 
         Returns:
-            标准化后的候选交易员信息字典列表（含 `address`、`username`、`pnl`、`vol`、`rank`）。
+            标准化后的高质量候选交易员信息字典列表（含 `address`、`username`、`leaderboard_pnl`、`leaderboard_vol`、`rank`）。
         """
+        fetch_lim = 50 if filter_sybil else max(1, min(limit, 50))
         payload = self._get_json(
             self.DATA_API_BASE,
             "/v2/leaderboard",
             {
-                "limit": max(1, min(limit, 50)),
+                "limit": fetch_lim,
                 "time_period": time_period.upper(),
                 "category": category.upper(),
                 "order_by": order_by.upper(),
@@ -158,14 +173,19 @@ class PolymarketClient:
             ).strip().lower()
             if not addr or not addr.startswith("0x") or addr in seen:
                 continue
+            username = str(item.get("user_name") or item.get("userName") or item.get("name") or addr[:10])
+            pnl_val = self._safe_float(item.get("pnl"))
+            vol_val = self._safe_float(item.get("volume") or item.get("vol"))
+            if filter_sybil and self._is_suspected_sybil_farm(username, pnl_val, vol_val):
+                continue
             seen.add(addr)
             candidates.append(
                 {
                     "rank": int(self._safe_float(item.get("rank")) or idx),
                     "address": addr,
-                    "username": str(item.get("user_name") or item.get("userName") or item.get("name") or addr[:10]),
-                    "leaderboard_pnl": self._safe_float(item.get("pnl")),
-                    "leaderboard_vol": self._safe_float(item.get("volume") or item.get("vol")),
+                    "username": username,
+                    "leaderboard_pnl": pnl_val,
+                    "leaderboard_vol": vol_val,
                 }
             )
             if len(candidates) >= limit:
@@ -352,6 +372,70 @@ class PolymarketClient:
                 trade.market_liquidity_usd = float(info["liquidity_usd"])
 
         return market_map
+
+    def fetch_market_resolutions(self, condition_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """批量查询 Gamma API 判定指定市场的最新结算状态及各方向最终赔付价（1.0 或 0.0）。
+
+        Args:
+            condition_ids: 待检查是否已结算的市场 `condition_id` 列表。
+
+        Returns:
+            以 `condition_id` 为键的字典，包含 `closed`、`resolved`、`outcome_payouts`（小写 outcome -> 1.0/0.0）。
+        """
+        unique_ids = sorted({str(c).strip() for c in condition_ids if str(c).strip()})
+        resolutions: dict[str, dict[str, Any]] = {}
+        if not unique_ids:
+            return resolutions
+
+        def _parse_json_list(val: Any) -> list[Any]:
+            """兼容 Gamma API 返回 JSON 字符串或原生列表格式的 `outcomes`/`outcomePrices`。"""
+            if isinstance(val, list):
+                return val
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val)
+                    return parsed if isinstance(parsed, list) else []
+                except json.JSONDecodeError:
+                    return []
+            return []
+
+        batch_size = 20
+        for i in range(0, len(unique_ids), batch_size):
+            batch = unique_ids[i : i + batch_size]
+            try:
+                # Gamma /markets 默认过滤已关闭市场，必须显式传 closed=true 才能查到已结算盘口与最终 outcomePrices
+                payload = self._get_json(
+                    self.GAMMA_API_BASE,
+                    "/markets",
+                    {"condition_ids": batch, "closed": "true"},
+                )
+            except PolymarketAPIError:
+                continue
+            if not isinstance(payload, list):
+                continue
+
+            for m in payload:
+                cid = str(m.get("conditionId") or m.get("condition_id") or "").strip()
+                if not cid:
+                    continue
+                closed = bool(m.get("closed", False))
+                outcomes = [str(o).strip() for o in _parse_json_list(m.get("outcomes"))]
+                prices = [self._safe_float(p) for p in _parse_json_list(m.get("outcomePrices"))]
+                payouts: dict[str, float] = {}
+                resolved = False
+                if closed and outcomes and len(outcomes) == len(prices):
+                    # 参考 polymarket-rust-copy-bot：已关闭市场出现唯一收敛至 1.0 的赢方即可确定性结算
+                    winners = [idx for idx, p in enumerate(prices) if p >= 0.99]
+                    if len(winners) == 1:
+                        resolved = True
+                        for idx, name in enumerate(outcomes):
+                            payouts[name.lower()] = 1.0 if idx == winners[0] else 0.0
+                resolutions[cid] = {
+                    "closed": closed,
+                    "resolved": resolved,
+                    "outcome_payouts": payouts,
+                }
+        return resolutions
 
     def fetch_price_history(
         self, asset_id: str, start_ts: int, end_ts: int, fidelity_minutes: int = 1

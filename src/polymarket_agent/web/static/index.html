@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Polymarket 跟单交易员调研助手 Agent · V1</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <header class="topbar">
@@ -26,6 +26,7 @@
     <button class="tab-btn active" data-tab="batch">批量海选工作流 (HITL)</button>
     <button class="tab-btn" data-tab="single">单地址深度体检</button>
     <button class="tab-btn" data-tab="copy">智能模拟跟单 (4h AI 复盘)</button>
+    <button class="tab-btn tab-btn-live" data-tab="live">真实跟单 (实盘 & 4h AI 复盘)</button>
     <button class="tab-btn" data-tab="chat">AI 对话助手 (多轮追问 & 记忆)</button>
     <button class="tab-btn" data-tab="history">历史任务与 LLM 追踪</button>
   </nav>
@@ -42,8 +43,20 @@
         <form id="batch-form" class="form-grid">
           <div class="field field-full">
             <label for="user-goal">自然语言海选目标（意图解析节点）</label>
-            <textarea id="user-goal" rows="2" placeholder="例如：帮我找适合 2000 美元、手动 5 秒延迟跟单、专注电竞和体育板块的顶级交易员 20 名（也可直接粘贴 0x 地址）">帮我找适合 5000 美元、手动 60 秒延迟跟单、专注宏观和政治板块的稳健波段交易员 10 名</textarea>
-            <span class="hint">意图解析节点会自动提取文中的人数、资金、延迟、板块、数据源或 0x 地址，并优先覆盖下方默认值。</span>
+            <textarea id="user-goal" rows="2" placeholder="例如：帮我找和 0x9283... 或 fantasy7788 画像类似、近7天有交易量、近一个月收益为正的交易员 15 名">帮我找适合 5000 美元、手动 60 秒延迟跟单、专注宏观和政治板块的稳健波段交易员 10 名</textarea>
+            <span class="hint">意图解析节点会自动提取文中的人数、资金、延迟、板块、近期活跃/正收益约束、数据源，或「找与某交易员类似」的画像检索需求。</span>
+          </div>
+
+          <div class="field">
+            <label for="batch-seed-select">🎯 按交易员画像搜类似（快速选已有种子）</label>
+            <select id="batch-seed-select">
+              <option value="">-- 不启用相似画像搜索（常规海选） --</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="batch-seed-address">或输入种子交易员地址 / 名称（0x...）</label>
+            <input id="batch-seed-address" type="text" placeholder="留空则常规海选；填 0x... 或交易员名即启动画像相似检索" />
           </div>
 
           <div class="field">
@@ -106,6 +119,9 @@
         </div>
 
         <div id="workflow-nodes" class="workflow-nodes"></div>
+
+        <!-- 相似画像检索基准种子卡（仅相似搜索模式展示） -->
+        <div id="seed-profile-card" class="seed-profile-card hidden"></div>
 
         <div class="progress-wrap">
           <div class="progress-bar">
@@ -208,6 +224,7 @@
           <h2>单地址体检详情报告</h2>
           <div style="display:flex;gap:10px;align-items:center;">
             <span id="single-verdict-badge" class="badge"></span>
+            <button id="btn-single-find-similar" type="button" class="btn btn-secondary btn-sm hidden">🔍 搜类似画像交易员</button>
             <button id="btn-single-enroll" type="button" class="btn btn-primary btn-sm hidden">+ 加入智能模拟跟单</button>
           </div>
         </div>
@@ -224,11 +241,6 @@
             <p id="copy-scheduler-detail" class="hint">后台每 4 小时自动同步跟单现状并由 DeepSeek 判断继续、调参、暂停或停止</p>
           </div>
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-            <select id="copy-demo-scenario" class="compact-select" title="样例同步情景（仅内置样例生效）">
-              <option value="normal">同步情景：稳健延续</option>
-              <option value="drift_category">同步情景：策略漂移（乱买Crypto亏钱）</option>
-              <option value="severe_drawdown">同步情景：大幅回撤（触发熔断）</option>
-            </select>
             <button id="btn-refresh-copy" class="btn btn-secondary">刷新模拟盘</button>
           </div>
         </div>
@@ -240,9 +252,19 @@
             <thead>
               <tr>
                 <th>交易员</th>
-                <th>状态</th>
-                <th>模拟资金 / 净值</th>
-                <th>累计盈亏 / 回撤</th>
+                <th>
+                  <button type="button" class="sort-btn" data-copy-sort="status">状态 <span class="sort-arrow">⇅</span></button>
+                </th>
+                <th>
+                  <button type="button" class="sort-btn" data-copy-sort="allocation">模拟资金 <span class="sort-arrow">⇅</span></button>
+                  <span style="opacity:.45;">/</span>
+                  <button type="button" class="sort-btn" data-copy-sort="equity">净值 <span class="sort-arrow">⇅</span></button>
+                </th>
+                <th>
+                  <button type="button" class="sort-btn" data-copy-sort="pnl">累计盈亏 <span class="sort-arrow">⇅</span></button>
+                  <span style="opacity:.45;">/</span>
+                  <button type="button" class="sort-btn" data-copy-sort="drawdown">回撤 <span class="sort-arrow">⇅</span></button>
+                </th>
                 <th>当前风控参数</th>
                 <th>下次 AI 复盘</th>
                 <th>AI 自动执行</th>
@@ -264,6 +286,7 @@
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button id="btn-detail-sync" type="button" class="btn btn-secondary">同步最新成交</button>
               <button id="btn-detail-review" type="button" class="btn btn-warning btn-sm">立即执行 AI 复盘</button>
+              <button id="btn-detail-promote" type="button" class="btn btn-live btn-sm">🚀 同步到真实跟单</button>
               <button id="btn-detail-edit" type="button" class="btn btn-secondary">编辑参数</button>
               <button id="btn-detail-start" type="button" class="btn btn-primary btn-sm hidden">手动启动跟单</button>
               <button id="btn-detail-pause" type="button" class="btn btn-warning btn-sm hidden">手动暂停跟单</button>
@@ -279,10 +302,10 @@
                   <thead>
                     <tr>
                       <th>市场 / 板块</th>
-                      <th>原价 → 模拟价</th>
+                      <th>买入价 / 平仓价</th>
                       <th>滑点</th>
-                      <th>状态</th>
-                      <th>模拟盈亏</th>
+                      <th>持仓状态</th>
+                      <th>平仓盈利 / 本金</th>
                     </tr>
                   </thead>
                   <tbody id="copy-orders-tbody"></tbody>
@@ -293,6 +316,106 @@
             <div>
               <h3 class="sub-heading">4 小时 AI 复盘与调参决策记录</h3>
               <div id="copy-reviews-list" class="review-timeline"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3B: 真实跟单 (实盘风控 & 4h AI 复盘) -->
+    <section id="tab-live" class="tab-panel">
+      <div class="card live-accent-card">
+        <div class="card-header">
+          <div>
+            <h2>真实跟单总览（强制金额额度上限 & 每 4 小时 AI 复盘守护）</h2>
+            <p id="live-scheduler-detail" class="hint">后台每 4 小时自动复盘实盘跟单表现；AI 只能收紧风控或止停，严禁自行调高最大金额额度</p>
+          </div>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <button id="btn-live-kill-switch" type="button" class="btn btn-danger btn-sm">🚨 全局一键紧急止停</button>
+            <button id="btn-refresh-live" type="button" class="btn btn-secondary">刷新实盘</button>
+          </div>
+        </div>
+
+        <div id="live-executor-banner" class="live-banner">正在检测 Polymarket CLOB 实盘执行器状态...</div>
+
+        <!-- 当前真实账号资产卡片（后台每 5 分钟更新缓存，页面秒开不阻塞） -->
+        <div id="live-account-card" class="account-snapshot-card">
+          <div class="account-snapshot-head">
+            <div>
+              <strong>💳 当前真实账号资产概览</strong>
+              <span id="live-account-wallet" class="mono" style="margin-left:8px;">-</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span id="live-account-meta" class="mono">后台每 5 分钟自动更新缓存</span>
+              <button id="btn-refresh-live-account" type="button" class="btn btn-secondary btn-sm">立即刷新余额</button>
+            </div>
+          </div>
+          <div id="live-account-grid" class="kpi-grid" style="grid-template-columns:repeat(3, 1fr);margin-bottom:0;">
+            <div class="kpi"><div class="kpi-label">可用 USDC 余额</div><div class="kpi-val">-</div></div>
+            <div class="kpi"><div class="kpi-label">当前持仓价值</div><div class="kpi-val">-</div></div>
+            <div class="kpi"><div class="kpi-label">账号总资产 (余额 + 持仓)</div><div class="kpi-val">-</div></div>
+          </div>
+        </div>
+
+        <div id="live-kpi-grid" class="kpi-grid"></div>
+
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>交易员 / 同比例来源</th>
+                <th>执行模式 / 状态</th>
+                <th>最大使用额度 / 已用进度</th>
+                <th>实盘盈亏 / 回撤</th>
+                <th>同比例风控参数</th>
+                <th>下次 AI 复盘</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="live-subs-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="live-detail-panel" class="hidden">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 id="live-detail-title">真实跟单明细</h2>
+              <p id="live-detail-subtitle" class="hint"></p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="btn-live-detail-sync" type="button" class="btn btn-secondary">立即同步信号</button>
+              <button id="btn-live-detail-review" type="button" class="btn btn-warning btn-sm">立即执行 4h AI 复盘</button>
+              <button id="btn-live-detail-edit" type="button" class="btn btn-secondary">调整额度与参数</button>
+              <button id="btn-live-detail-start" type="button" class="btn btn-primary btn-sm hidden">手动启动实盘</button>
+              <button id="btn-live-detail-pause" type="button" class="btn btn-warning btn-sm hidden">手动暂停实盘</button>
+              <button id="btn-live-detail-stop" type="button" class="btn btn-danger btn-sm hidden">手动停止实盘</button>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div>
+              <h3 class="sub-heading">实盘执行 & 额度/滑点风控拦截记录</h3>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>市场 / 板块</th>
+                      <th>原价 → 限价</th>
+                      <th>下单额 / 模式</th>
+                      <th>执行状态 / OrderID</th>
+                      <th>阶段盈亏</th>
+                    </tr>
+                  </thead>
+                  <tbody id="live-orders-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="sub-heading">每 4 小时实盘 AI 复盘决策记录</h3>
+              <div id="live-reviews-list" class="review-timeline"></div>
             </div>
           </div>
         </div>
@@ -549,6 +672,125 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=9"></script>
+  <!-- 从模拟跟单一键同步到真实跟单弹窗（强制最大使用额度 + 同比例调整策略） -->
+  <div id="promote-live-modal" class="modal hidden">
+    <div class="modal-backdrop" id="promote-modal-backdrop"></div>
+    <div class="modal-dialog" style="width:min(720px, 100%);">
+      <div class="modal-header">
+        <h3 id="promote-modal-title">🚀 一键同步到真实跟单（同比例策略调整）</h3>
+        <button id="promote-modal-close" class="btn btn-secondary">取消</button>
+      </div>
+      <div class="modal-body">
+        <form id="promote-live-form" class="form-grid" style="grid-template-columns:1fr 1fr;">
+          <input type="hidden" id="pm-paper-sub-id" value="" />
+          <div class="field field-full">
+            <label for="pm-budget">真实最大使用金额额度 (USD) <strong style="color:#f87171;">* 必填硬上限</strong></label>
+            <input id="pm-budget" type="number" min="10" step="any" placeholder="例如：200（系统将严格锁定累计支出绝不超过此额度）" required />
+            <span class="hint">系统将按「真实最大额度 ÷ 模拟分配资金」自动同比例缩放单笔上限、日限额与回撤熔断金额。</span>
+          </div>
+
+          <div class="field">
+            <label for="pm-daily-ratio">单日最高使用比例（占总额度 %）</label>
+            <input id="pm-daily-ratio" type="number" min="10" max="100" step="5" value="50" required />
+          </div>
+
+          <div class="field">
+            <label for="pm-exec-mode">实盘执行模式</label>
+            <select id="pm-exec-mode">
+              <option value="dry_run" selected>dry_run（实盘风控预演：走真实额度/滑点拦截，不发链上单）</option>
+              <option value="live_clob">live_clob（Polymarket CLOB 真实签名限价下单）</option>
+            </select>
+          </div>
+
+          <div class="field field-full">
+            <div id="promote-preview-box" class="promote-preview-box">
+              请输入「真实最大使用金额额度」以实时查看同比例调整后的实盘策略参数...
+            </div>
+          </div>
+
+          <div class="field field-full checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="pm-auto-apply" checked />
+              开启每 4 小时 AI 自动复盘执行（仅允许收紧仓位/滑点/拉黑/暂停/停止，严禁 AI 调高最大额度）
+            </label>
+          </div>
+
+          <div class="actions field-full" style="justify-content:flex-end;">
+            <button type="submit" id="pm-submit-btn" class="btn btn-live">确认同步并启动真实跟单</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 编辑真实跟单额度与风控参数弹窗 -->
+  <div id="live-edit-modal" class="modal hidden">
+    <div class="modal-backdrop" id="live-edit-backdrop"></div>
+    <div class="modal-dialog" style="width:min(680px, 100%);">
+      <div class="modal-header">
+        <h3 id="live-edit-title">调整真实跟单额度与参数</h3>
+        <button id="live-edit-close" class="btn btn-secondary">取消</button>
+      </div>
+      <div class="modal-body">
+        <form id="live-edit-form" class="form-grid" style="grid-template-columns:1fr 1fr;">
+          <input type="hidden" id="le-sub-id" value="" />
+          <div class="field">
+            <label for="le-budget">最大使用金额额度 (USD，自动同比例重算单笔上限)</label>
+            <input id="le-budget" type="number" min="10" step="any" required />
+          </div>
+          <div class="field">
+            <label for="le-daily-cap">单日使用额度上限 (USD)</label>
+            <input id="le-daily-cap" type="number" min="1" step="any" required />
+          </div>
+          <div class="field">
+            <label for="le-exec-mode">执行模式</label>
+            <select id="le-exec-mode">
+              <option value="dry_run">dry_run（实盘风控预演）</option>
+              <option value="live_clob">live_clob（真实链上下单）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="le-max-pos">单市场仓位上限 (%)</label>
+            <input id="le-max-pos" type="number" min="1" max="25" step="any" required />
+          </div>
+          <div class="field">
+            <label for="le-delay">最大允许延迟 (秒)</label>
+            <input id="le-delay" type="number" min="5" max="3600" step="1" required />
+          </div>
+          <div class="field">
+            <label for="le-slippage">最大容忍滑点</label>
+            <input id="le-slippage" type="number" min="0.005" max="0.10" step="any" required />
+          </div>
+          <div class="field">
+            <label for="le-sl">单笔止损比例</label>
+            <input id="le-sl" type="number" min="0.05" max="0.80" step="any" required />
+          </div>
+          <div class="field">
+            <label for="le-dd">最大回撤熔断比例</label>
+            <input id="le-dd" type="number" min="0.05" max="0.50" step="any" required />
+          </div>
+          <div class="field">
+            <label for="le-interval">AI 复盘周期 (小时)</label>
+            <input id="le-interval" type="number" min="0.5" max="168" step="any" required />
+          </div>
+          <div class="field">
+            <label for="le-avoid">避开板块 (逗号分隔)</label>
+            <input id="le-avoid" type="text" />
+          </div>
+          <div class="field field-full checkbox-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="le-auto-apply" checked />
+              允许每 4 小时 AI 复盘自动收紧风控或止停
+            </label>
+          </div>
+          <div class="actions field-full" style="justify-content:flex-end;">
+            <button type="submit" id="le-submit-btn" class="btn btn-live">保存实盘额度与参数</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

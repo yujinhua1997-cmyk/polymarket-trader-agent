@@ -7,8 +7,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from polymarket_agent.analytics.quant_engine import analyze_trader
+from polymarket_agent.clients.polymarket import PolymarketClient
 from polymarket_agent.config import AppConfig, CopyConstraints
 from polymarket_agent.demo_data import get_demo_cases
+from polymarket_agent.models import Position, Trade
 from polymarket_agent.prompts.loader import load_prompt_template, parse_llm_profile
 from polymarket_agent.storage.sqlite_store import SQLiteStore
 from polymarket_agent.workflows.inspect_trader import (
@@ -175,6 +178,141 @@ class TestV0Pipeline(unittest.TestCase):
         self.assertEqual(len(reports), 1)
         self.assertEqual(reports[0]["tag"], "COPYABLE")
         self.assertEqual(store.count_llm_traces(), 1)
+
+    def test_buy_and_hold_to_settlement_not_rejected_as_high_freq(self) -> None:
+        """验证单笔买入持有至结算的稳健波段交易员不会被误判为 0.25h 的 HIGH_FREQ。"""
+        addr = "0x1111111111111111111111111111111111111111"
+        now_ts = 1_770_000_000
+        trades: list[Trade] = []
+        closed_positions: list[Position] = []
+        for idx in range(12):
+            cid = f"0xcond_{idx:02d}"
+            asset = f"asset_{idx:02d}"
+            ts = now_ts - (idx + 2) * 86_400
+            price = 0.50 if idx < 9 else 0.55
+            usdc = 1000.0
+            size = usdc / price
+            won = idx < 9
+            realized = (size * 1.0 - usdc) if won else (-usdc)
+            trades.append(
+                Trade(
+                    trade_id=f"t_{idx}",
+                    address=addr,
+                    condition_id=cid,
+                    asset_id=asset,
+                    market_title=f"Will Fed cut rates at meeting #{idx + 1}?",
+                    category="ECONOMICS",
+                    outcome="Yes",
+                    side="BUY",
+                    price=price,
+                    size=size,
+                    usdc_value=usdc,
+                    timestamp=ts,
+                    market_liquidity_usd=250_000.0,
+                )
+            )
+            closed_positions.append(
+                Position(
+                    condition_id=cid,
+                    asset_id=asset,
+                    market_title=f"Will Fed cut rates at meeting #{idx + 1}?",
+                    category="ECONOMICS",
+                    outcome="Yes",
+                    size=size,
+                    avg_price=price,
+                    current_price=1.0 if won else 0.0,
+                    initial_value=usdc,
+                    current_value=size if won else 0.0,
+                    realized_pnl=realized,
+                    unrealized_pnl=0.0,
+                    closed=True,
+                )
+            )
+        metrics, _ = analyze_trader(
+            address=addr,
+            trades=trades,
+            open_positions=[],
+            closed_positions=closed_positions,
+            price_histories={},
+            constraints=CopyConstraints(sim_delay_seconds=60),
+            reference_now_ts=now_ts,
+        )
+        self.assertGreaterEqual(metrics.median_holding_hours, 12.0)
+        self.assertTrue(metrics.filter_verdict.passed)
+        self.assertEqual(metrics.filter_verdict.tag, "COPYABLE")
+        self.assertGreaterEqual(metrics.copyability_score, 70.0)
+
+    def test_ultra_short_5m_market_still_rejected_as_high_freq(self) -> None:
+        """验证专门博弈 5m Up-or-Down 超短二元盘口的账号仍会被严判为 HIGH_FREQ。"""
+        addr = "0x2222222222222222222222222222222222222222"
+        now_ts = 1_770_000_000
+        trades: list[Trade] = []
+        closed_positions: list[Position] = []
+        for idx in range(12):
+            cid = f"0xbtc5m_{idx:02d}"
+            asset = f"asset_5m_{idx:02d}"
+            ts = now_ts - (idx + 1) * 3600
+            trades.append(
+                Trade(
+                    trade_id=f"t5m_{idx}",
+                    address=addr,
+                    condition_id=cid,
+                    asset_id=asset,
+                    market_title=f"Bitcoin Up or Down - 5m slot #{idx + 1}",
+                    category="CRYPTO",
+                    outcome="Up",
+                    side="BUY",
+                    price=0.50,
+                    size=1000.0,
+                    usdc_value=500.0,
+                    timestamp=ts,
+                    market_liquidity_usd=200_000.0,
+                )
+            )
+            closed_positions.append(
+                Position(
+                    condition_id=cid,
+                    asset_id=asset,
+                    market_title=f"Bitcoin Up or Down - 5m slot #{idx + 1}",
+                    category="CRYPTO",
+                    outcome="Up",
+                    size=1000.0,
+                    avg_price=0.50,
+                    current_price=1.0,
+                    initial_value=500.0,
+                    current_value=1000.0,
+                    realized_pnl=500.0,
+                    unrealized_pnl=0.0,
+                    closed=True,
+                )
+            )
+        metrics, _ = analyze_trader(
+            address=addr,
+            trades=trades,
+            open_positions=[],
+            closed_positions=closed_positions,
+            price_histories={},
+            constraints=CopyConstraints(sim_delay_seconds=60),
+            reference_now_ts=now_ts,
+        )
+        self.assertLess(metrics.median_holding_hours, 0.5)
+        self.assertFalse(metrics.filter_verdict.passed)
+        self.assertEqual(metrics.filter_verdict.tag, "HIGH_FREQ")
+
+    def test_sybil_farm_filter_detects_5m_bot_and_keeps_real_trader(self) -> None:
+        """验证排行榜 Sybil 矩阵号识别规则可拦截 5m 自动刷子号并保留真实高盈利交易员。"""
+        self.assertTrue(
+            PolymarketClient._is_suspected_sybil_farm(
+                "0x8edb6bc0E3bD8455B952d59d367BD2D8Bc5499DF-1779888578794",
+                pnl=1_536_237.0,
+                vol=357_047.0,
+            )
+        )
+        self.assertTrue(PolymarketClient._is_suspected_sybil_farm("loser_wallet", pnl=-120.0, vol=50_000.0))
+        self.assertTrue(PolymarketClient._is_suspected_sybil_farm("tiny_wallet", pnl=300.0, vol=500.0))
+        self.assertFalse(
+            PolymarketClient._is_suspected_sybil_farm("TheReturnOfDarthMaul", pnl=59_369.0, vol=250_000.0)
+        )
 
 
 if __name__ == "__main__":

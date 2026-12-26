@@ -312,32 +312,125 @@ class CopyTradingEngine:
         }
         return order, pnl_usd
 
-    def sync_subscription(self, sub_id: str, *, scenario: str = "normal") -> dict[str, Any]:
-        """同步一次目标交易员最新成交（在线抓取真实 Polymarket 成交，或对样例运行模拟步进）。
+    def _open_paper_buy_order(
+        self,
+        sub: dict[str, Any],
+        *,
+        available_cash: float,
+        source_trade_id: str,
+        condition_id: str,
+        market_title: str,
+        category: str,
+        outcome: str,
+        trader_price: float,
+        sim_fill_price: float,
+        trade_ts: int,
+    ) -> tuple[dict[str, Any], float]:
+        """参考 `polymarket-rust-copy-bot` 账本模型执行一笔真实模拟跟单 `BUY` 开仓（初始状态为未平仓 `OPEN`）。
+
+        Args:
+            sub: 当前订阅记录字典。
+            available_cash: 当前账户可用空闲模拟现金（已扣除其他未平仓单占用的本金）。
+            source_trade_id: 源交易唯一 ID（幂等去重）。
+            condition_id: 市场 ID。
+            market_title: 市场标题。
+            category: 市场板块。
+            outcome: 押注方向（Yes/No 等）。
+            trader_price: 交易员原始买入价。
+            sim_fill_price: 叠加延迟滑点后的模拟买入成交价。
+            trade_ts: 源成交时间戳。
+
+        Returns:
+            `(order_dict, cash_used_usd)` 二元组；开仓阶段已实现盈亏固定为 `0.0`，平仓或结算后才结算盈亏。
+        """
+        avoid_set = {c.lower() for c in (sub.get("avoid_categories") or [])}
+        slippage_cents = round(abs(sim_fill_price - trader_price), 4)
+        max_slip = float(sub["max_slippage_cents"])
+
+        max_notional = float(sub["allocation_usd"]) * (float(sub["max_position_pct"]) / 100.0)
+        notional = round(min(max_notional, available_cash), 2)
+
+        status = "OPEN"
+        position_status = "OPEN"
+        skip_reason = ""
+        shares = 0.0
+        cash_used = 0.0
+
+        if category.lower() in avoid_set:
+            status = "SKIPPED_AVOID_CATEGORY"
+            position_status = "SKIPPED"
+            skip_reason = f"板块 {category} 位于避开黑名单"
+            notional = 0.0
+        elif slippage_cents > max_slip:
+            status = "SKIPPED_SLIPPAGE"
+            position_status = "SKIPPED"
+            skip_reason = f"模拟滑点 {slippage_cents:.3f} 超过上限 {max_slip:.3f}"
+            notional = 0.0
+        elif notional < 10.0:
+            status = "SKIPPED_CAP"
+            position_status = "SKIPPED"
+            skip_reason = f"可用空闲模拟现金不足（当前可用 ${available_cash:,.2f}）"
+            notional = 0.0
+        else:
+            shares = round(notional / max(0.02, sim_fill_price), 4)
+            cash_used = notional
+
+        order = {
+            "sub_id": sub["sub_id"],
+            "source_trade_id": source_trade_id,
+            "condition_id": condition_id,
+            "market_title": market_title,
+            "category": category,
+            "outcome": outcome,
+            "side": "BUY",
+            "trader_price": round(trader_price, 4),
+            "sim_fill_price": round(sim_fill_price, 4),
+            "slippage_cents": slippage_cents,
+            "shares": shares,
+            "notional_usd": notional,
+            "status": status,
+            "position_status": position_status,
+            "exit_price": 0.0,
+            "closed_at": 0,
+            "skip_reason": skip_reason,
+            "pnl_usd": 0.0,
+            "trade_ts": trade_ts,
+        }
+        return order, cash_used
+
+    def sync_subscription(
+        self,
+        sub_id: str,
+        *,
+        scenario: str = "normal",
+        injected_trades: list[Any] | None = None,
+        injected_resolutions: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """同步目标交易员最新开平仓与市场结算（参考 `polymarket-rust-copy-bot`：BUY 开仓为未平仓 OPEN，跟卖或市场结算后平仓并结算盈亏）。
 
         Args:
             sub_id: 订阅 ID。
-            scenario: 仅对 `source='demo'` 生效的模拟情景：
-                - `"normal"`: 稳健延续原策略优势
-                - `"drift_category"`: 交易员漂移去买高波动亏损的 Crypto 板块且滑点抬升（触发 AI 调参）
-                - `"severe_drawdown"`: 连续重仓判断失误导致模拟大幅回撤（触发 AI / 硬熔断停止）
+            scenario: 仅对 `source='demo'` 单元测试样例生效的模拟情景。
+            injected_trades: 可选注入 `Trade` 列表（便于确定性测试开仓与跟卖平仓闭环）。
+            injected_resolutions: 可选注入市场结算结果映射（便于确定性测试市场结算平仓）。
 
         Returns:
-            包含 `new_orders` 数量与最新 `subscription` 状态的字典。
+            包含 `new_orders`、`closed_orders` 与最新 `subscription` 状态的字典。
         """
         sub = self.store.get_copy_subscription(sub_id)
         if not sub:
             raise ValueError(f"模拟跟单不存在: {sub_id}")
         if sub["status"] != "active":
-            return {"sub_id": sub_id, "new_orders": 0, "subscription": sub}
+            return {"sub_id": sub_id, "new_orders": 0, "closed_orders": 0, "subscription": sub}
 
         now = int(time.time())
         step = int(sub["sim_step_count"]) + 1
         new_orders_count = 0
+        closed_orders_count = 0
         pnl_delta_total = 0.0
         latest_ts = int(sub["last_synced_ts"])
 
-        if sub["source"] == "demo":
+        if sub["source"] == "demo" and injected_trades is None:
             batch = self._generate_demo_copy_trades(sub, step=step, scenario=scenario, now_ts=now)
             for item in batch:
                 order, pnl_delta = self._apply_paper_order(sub, **item)
@@ -345,52 +438,136 @@ class CopyTradingEngine:
                     new_orders_count += 1
                     pnl_delta_total += pnl_delta
                 latest_ts = max(latest_ts, int(item["trade_ts"]))
+
+            realized = round(float(sub["realized_pnl_usd"]) + pnl_delta_total, 2)
+            equity = round(max(0.0, float(sub["allocation_usd"]) + realized), 2)
+            peak = max(float(sub["peak_equity_usd"]), equity)
+            dd_pct = round(max(float(sub["max_drawdown_pct"]), (peak - equity) / peak if peak > 0 else 0.0), 4)
+            updated = self.store.update_copy_subscription(
+                sub_id,
+                {
+                    "realized_pnl_usd": realized,
+                    "cash_usd": equity,
+                    "equity_usd": equity,
+                    "peak_equity_usd": peak,
+                    "max_drawdown_pct": dd_pct,
+                    "sim_step_count": step,
+                    "last_synced_ts": latest_ts,
+                },
+            )
+            return {"sub_id": sub_id, "new_orders": new_orders_count, "closed_orders": 0, "subscription": updated}
+
+        # --- 真实交易员模拟盘：BUY 开仓(OPEN) -> SELL 跟卖平仓(CLOSED_SOLD) -> 市场结算平仓(CLOSED_SETTLED) ---
+        pm: PolymarketClient | None = None
+        if injected_trades is not None:
+            trades = list(injected_trades)
         else:
             pm = PolymarketClient(timeout=min(float(self.config.http_timeout), 12.0), store=self.store)
             try:
-                trades = pm.fetch_trades(sub["address"], max_trades=60)
-                # 先过滤出真正需要镜像的新增 BUY 成交（最多 8 笔），再只对这几笔做市场元数据补全，提速 7 倍以上
-                fresh_trades = [t for t in trades if t.timestamp > latest_ts and t.side == "BUY"][-8:]
-                positions = []
-                if fresh_trades:
-                    pm.enrich_markets(fresh_trades)
-                    positions = pm.fetch_positions(sub["address"], limit=100)
+                trades = pm.fetch_trades(sub["address"], max_trades=80)
             except PolymarketAPIError as exc:
                 raise RuntimeError(f"同步真实交易员 {sub['address']} 成交失败：{exc}") from exc
 
-            pos_price_map = {
-                (p.condition_id, p.outcome): p.current_price
-                for p in positions
-                if p.current_price > 0
-            }
+        # 按时间升序筛选新增的 BUY / SELL 成交（单次最多处理 12 笔保持稳定节奏）
+        fresh_trades = sorted(
+            [t for t in trades if t.timestamp > latest_ts and t.side in ("BUY", "SELL")],
+            key=lambda x: (x.timestamp, x.trade_id),
+        )[-12:]
+        if fresh_trades and pm is not None:
+            pm.enrich_markets(fresh_trades)
 
-            for t in fresh_trades:
-                # 估算延迟成交滑点
-                delay_factor = min(0.04, 0.004 + (int(sub["max_delay_seconds"]) / 600.0) * 0.015)
-                sim_price = min(0.98, round(t.price + delay_factor, 4))
-                cur_p = pos_price_map.get((t.condition_id, t.outcome), sim_price)
-                pnl_ratio = (cur_p - sim_price) / max(0.05, sim_price)
-                order, pnl_delta = self._apply_paper_order(
+        delay_factor = min(0.04, 0.004 + (int(sub["max_delay_seconds"]) / 600.0) * 0.015)
+        available_cash = float(sub["cash_usd"])
+
+        for t in fresh_trades:
+            if t.side == "BUY":
+                sim_buy_price = min(0.98, round(t.price + delay_factor, 4))
+                order, cash_used = self._open_paper_buy_order(
                     sub,
+                    available_cash=available_cash,
                     source_trade_id=t.trade_id,
                     condition_id=t.condition_id,
                     market_title=t.market_title,
                     category=t.category,
                     outcome=t.outcome,
-                    side=t.side,
                     trader_price=t.price,
-                    sim_fill_price=sim_price,
-                    pnl_ratio=pnl_ratio,
+                    sim_fill_price=sim_buy_price,
                     trade_ts=t.timestamp,
                 )
                 if self.store.insert_copy_order(order):
                     new_orders_count += 1
-                    pnl_delta_total += pnl_delta
-                latest_ts = max(latest_ts, t.timestamp)
+                    available_cash = round(max(0.0, available_cash - cash_used), 2)
+            elif t.side == "SELL":
+                # 目标交易员卖出时，关闭同订阅下对应 (condition_id, outcome) 的未平仓单并精确结算盈亏
+                open_matches = [
+                    o
+                    for o in self.store.list_open_copy_orders(sub_id)
+                    if o["condition_id"] == t.condition_id and str(o["outcome"]).lower() == str(t.outcome).lower()
+                ]
+                if open_matches:
+                    sim_sell_price = max(0.01, round(t.price - delay_factor, 4))
+                    for o in open_matches:
+                        proceeds = round(float(o["shares"]) * sim_sell_price, 2)
+                        pnl_usd = round(proceeds - float(o["notional_usd"]), 2)
+                        closed = self.store.close_copy_order(
+                            int(o["id"]),
+                            status="CLOSED_SOLD",
+                            exit_price=sim_sell_price,
+                            pnl_usd=pnl_usd,
+                            closed_at=t.timestamp,
+                            skip_reason=f"跟随交易员卖出平仓 (原卖价 {t.price:.3f} → 模拟卖价 {sim_sell_price:.3f})",
+                        )
+                        if closed:
+                            closed_orders_count += 1
+                            available_cash = round(available_cash + proceeds, 2)
+            latest_ts = max(latest_ts, t.timestamp)
 
-        # 更新模拟账本净值、峰值与最大回撤
-        realized = round(float(sub["realized_pnl_usd"]) + pnl_delta_total, 2)
-        equity = round(max(0.0, float(sub["allocation_usd"]) + realized), 2)
+        # 检查剩余未平仓单是否已市场结算（只查未平仓市场，不做高频浮盈盯市）
+        open_orders = self.store.list_open_copy_orders(sub_id)
+        if open_orders:
+            open_cids = [o["condition_id"] for o in open_orders]
+            if injected_resolutions is not None:
+                resolutions = injected_resolutions
+            else:
+                if pm is None:
+                    pm = PolymarketClient(timeout=min(float(self.config.http_timeout), 12.0), store=self.store)
+                resolutions = pm.fetch_market_resolutions(open_cids)
+
+            for o in open_orders:
+                res = resolutions.get(o["condition_id"])
+                if not res or not res.get("resolved"):
+                    continue
+                payout_map = res.get("outcome_payouts") or {}
+                payout_price = float(payout_map.get(str(o["outcome"]).lower(), 0.0))
+                payout = round(float(o["shares"]) * payout_price, 2)
+                pnl_usd = round(payout - float(o["notional_usd"]), 2)
+                reason = "市场已结算·盈利 (赔付 $1.00/份)" if payout_price >= 0.99 else "市场已结算·归零 (赔付 $0.00/份)"
+                if self.store.close_copy_order(
+                    int(o["id"]),
+                    status="CLOSED_SETTLED",
+                    exit_price=payout_price,
+                    pnl_usd=pnl_usd,
+                    closed_at=now,
+                    skip_reason=reason,
+                ):
+                    closed_orders_count += 1
+
+        # 基于完整订单台账精确重算账本（零累加漂移：未平仓按成本计价，仅已平仓计入 realized_pnl）
+        all_orders = self.store.list_copy_orders(sub_id, limit=500)
+        closed_list = [
+            o
+            for o in all_orders
+            if o.get("position_status") == "CLOSED"
+            or o["status"] in ("CLOSED_SOLD", "CLOSED_SETTLED", "FILLED", "STOPPED_OUT")
+        ]
+        open_list = [
+            o for o in all_orders if o.get("position_status") == "OPEN" or o["status"] == "OPEN"
+        ]
+        allocation = float(sub["allocation_usd"])
+        realized = round(sum(float(o["pnl_usd"]) for o in closed_list), 2)
+        open_cost = round(sum(float(o["notional_usd"]) for o in open_list), 2)
+        equity = round(max(0.0, allocation + realized), 2)
+        cash_free = round(max(0.0, equity - open_cost), 2)
         peak = max(float(sub["peak_equity_usd"]), equity)
         dd_pct = round(max(float(sub["max_drawdown_pct"]), (peak - equity) / peak if peak > 0 else 0.0), 4)
 
@@ -398,7 +575,7 @@ class CopyTradingEngine:
             sub_id,
             {
                 "realized_pnl_usd": realized,
-                "cash_usd": equity,
+                "cash_usd": cash_free,
                 "equity_usd": equity,
                 "peak_equity_usd": peak,
                 "max_drawdown_pct": dd_pct,
@@ -406,7 +583,12 @@ class CopyTradingEngine:
                 "last_synced_ts": latest_ts,
             },
         )
-        return {"sub_id": sub_id, "new_orders": new_orders_count, "subscription": updated}
+        return {
+            "sub_id": sub_id,
+            "new_orders": new_orders_count,
+            "closed_orders": closed_orders_count,
+            "subscription": updated,
+        }
 
     @staticmethod
     def _generate_demo_copy_trades(
@@ -550,18 +732,32 @@ class CopyTradingEngine:
         paper_pnl = round(equity - allocation, 2)
         paper_roi = round(paper_pnl / allocation, 4)
 
-        filled = [o for o in orders if o["status"] in ("FILLED", "STOPPED_OUT")]
+        open_orders = [o for o in orders if o.get("position_status") == "OPEN" or o["status"] == "OPEN"]
+        closed_orders = [
+            o
+            for o in orders
+            if o.get("position_status") == "CLOSED"
+            or o["status"] in ("CLOSED_SOLD", "CLOSED_SETTLED", "FILLED", "STOPPED_OUT")
+        ]
+        executed_all = open_orders + closed_orders
         skipped_slip = [o for o in orders if o["status"] == "SKIPPED_SLIPPAGE"]
         skipped_cat = [o for o in orders if o["status"] == "SKIPPED_AVOID_CATEGORY"]
         stopped_out = [o for o in orders if o["status"] == "STOPPED_OUT"]
+        closed_sold = [o for o in closed_orders if o["status"] == "CLOSED_SOLD"]
+        closed_settled = [o for o in closed_orders if o["status"] == "CLOSED_SETTLED"]
 
-        wins = [o for o in filled if float(o["pnl_usd"]) > 0]
-        win_rate = round(len(wins) / len(filled), 4) if filled else 0.0
-        avg_slip = round(sum(float(o["slippage_cents"]) for o in filled) / len(filled), 4) if filled else 0.0
+        open_cost_usd = round(sum(float(o["notional_usd"]) for o in open_orders), 2)
+        wins = [o for o in closed_orders if float(o["pnl_usd"]) > 0]
+        win_rate = round(len(wins) / len(closed_orders), 4) if closed_orders else 0.0
+        avg_slip = (
+            round(sum(float(o["slippage_cents"]) for o in executed_all) / len(executed_all), 4)
+            if executed_all
+            else 0.0
+        )
 
         cat_pnl: dict[str, float] = defaultdict(float)
         cat_count: dict[str, int] = defaultdict(int)
-        for o in filled:
+        for o in closed_orders:
             cat = str(o.get("category") or "Unknown")
             cat_pnl[cat] += float(o["pnl_usd"])
             cat_count[cat] += 1
@@ -585,13 +781,18 @@ class CopyTradingEngine:
             "max_drawdown_pct": float(sub["max_drawdown_pct"]),
             "max_drawdown_stop_pct": float(sub["max_drawdown_stop_pct"]),
             "total_orders": len(orders),
-            "filled_orders": len(filled),
+            "open_orders": len(open_orders),
+            "open_cost_usd": open_cost_usd,
+            "closed_orders": len(closed_orders),
+            "closed_sold_orders": len(closed_sold),
+            "closed_settled_orders": len(closed_settled),
+            "filled_orders": len(closed_orders),
             "stopped_out_orders": len(stopped_out),
             "skipped_slippage_count": len(skipped_slip),
             "skipped_avoid_category_count": len(skipped_cat),
             "paper_win_rate": win_rate,
             "baseline_win_rate": base_win,
-            "win_rate_drift": round(win_rate - base_win, 4) if (filled and base_win > 0) else 0.0,
+            "win_rate_drift": round(win_rate - base_win, 4) if (closed_orders and base_win > 0) else 0.0,
             "avg_slippage_cents": avg_slip,
             "category_summary": category_summary,
             "losing_categories": losing_categories,

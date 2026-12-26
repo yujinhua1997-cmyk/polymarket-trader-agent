@@ -29,7 +29,7 @@ def load_dotenv(env_path: Path | str = ".env") -> None:
 
 @dataclass(frozen=True)
 class AppConfig:
-    """应用全局运行配置（DeepSeek 接口、SQLite 路径、抓取上限等）。"""
+    """应用全局运行配置（DeepSeek 接口、SQLite 路径、抓取上限与可选实盘 CLOB 凭证）。"""
 
     deepseek_api_key: str
     deepseek_base_url: str = "https://api.deepseek.com"
@@ -38,6 +38,12 @@ class AppConfig:
     http_timeout: float = 20.0
     max_trades_per_wallet: int = 1000
     prompts_dir: Path = Path("prompts")
+    # 实盘 Polymarket CLOB 可选配置（仅从环境变量读取，绝不写入数据库或前端日志）
+    polymarket_private_key: str = ""
+    polymarket_funder_address: str = ""
+    polymarket_signature_type: str = "eoa"
+    polymarket_clob_host: str = "https://clob.polymarket.com"
+    polymarket_chain_id: int = 137
 
     @classmethod
     def from_env(cls, project_root: Path | None = None) -> "AppConfig":
@@ -67,6 +73,11 @@ class AppConfig:
             http_timeout=float(os.environ.get("POLYMARKET_HTTP_TIMEOUT", "20")),
             max_trades_per_wallet=int(os.environ.get("POLYMARKET_MAX_TRADES", "1000")),
             prompts_dir=prompts_dir,
+            polymarket_private_key=os.environ.get("POLYMARKET_PRIVATE_KEY", "").strip(),
+            polymarket_funder_address=os.environ.get("POLYMARKET_FUNDER_ADDRESS", "").strip(),
+            polymarket_signature_type=os.environ.get("POLYMARKET_SIGNATURE_TYPE", "eoa").strip().lower() or "eoa",
+            polymarket_clob_host=os.environ.get("POLYMARKET_CLOB_HOST", "https://clob.polymarket.com").rstrip("/"),
+            polymarket_chain_id=int(os.environ.get("POLYMARKET_CHAIN_ID", "137")),
         )
 
 
